@@ -278,7 +278,11 @@ def main(argv: list[str]) -> int:
     batches = plan_batches(selected, {p: p.stat().st_size for p in selected})
     if batches:
         api = Replicate(token)
-        version = api.latest_version()
+        try:
+            version = api.latest_version()
+        except (RuntimeError, requests.RequestException) as e:
+            print(f"Can't use {MODEL}: {e}", file=sys.stderr)
+            return 1
         print(f"{sum(map(len, selected.values()))} pages in {len(batches)} call(s)")
     for number, batch in enumerate(batches, start=1):
         label = f"Call {number}/{len(batches)}"
