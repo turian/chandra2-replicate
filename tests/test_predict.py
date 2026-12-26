@@ -196,3 +196,22 @@ def test_out_of_time_pages_fail_without_calling_the_model(convert, tmp_path, mon
     monkeypatch.setattr(predict, "RUN_BUDGET_S", -1)
     with pytest.raises(RuntimeError, match="Out of time"):
         convert([make_pdf(tmp_path / "a.pdf", 1)])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        html("Page 1.") + f'<div data-bbox="0 0 9 9" data-label="Figure"><p>{TEXT}</p></div>',
+        html("Page 1.") + TEXT,
+    ],
+)
+def test_text_that_never_reaches_the_markdown_is_reported(convert, tmp_path, answer):
+    _, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [answer]})
+    assert "built-in text" in documents["a.pdf"]["pages"][0]["warnings"][0]
+
+
+def test_a_failed_markdown_conversion_is_a_failed_page(convert, tmp_path):
+    nested = html("<b>" * 3000 + "deep" + "</b>" * 3000)
+    texts, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 2)], {1: [nested]}, max_retries=0)
+    assert documents["a.pdf"]["pages"][0]["status"] == "failed"
+    assert "**[OCR FAILED: page 1]**" in texts["a.md"]

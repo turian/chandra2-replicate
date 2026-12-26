@@ -34,6 +34,13 @@ PAPERS = json.loads((ROOT / "tests" / "papers.json").read_text())
 # Magron 8 and 9 (eqs. 9 and 10) are real errors: lost magnitude bars. The other four are
 # differences in layout, or equations the paper prints another way.
 KNOWN_MISMATCHES = {"padp2026": set(), "magron2023": {8, 9, 18, 20, 21, 22}}
+# Pages whose built-in text is partly inside figures, which are left out.
+KNOWN_WARNINGS = {
+    ("feiten1997.pdf", 1),
+    ("feiten1997.pdf", 12),
+    ("laitinen2013.pdf", 15),
+    ("moore1989.pdf", 12),
+}
 AGENT = {"User-Agent": "chandra2-replicate-verify/1.0"}
 
 results: list[tuple[str, str, str]] = []
@@ -74,11 +81,16 @@ def fetch_papers(folder: Path) -> tuple[list[Path], list[str]]:
 def check_batch(pdfs: list[Path], out: Path) -> None:
     command = ["uv", "run", str(ROOT / "chandra_batch.py"), *map(str, pdfs), "--out", str(out)]
     code = subprocess.run(command).returncode
-    pages = {
-        d["name"]: [(p["number"], p["status"]) for p in d["pages"]]
-        for f in out.glob("manifest-*.json")
-        for d in json.loads(f.read_text())["documents"]
-    }
+    manifests = [json.loads(f.read_text()) for f in out.glob("manifest-*.json")]
+    documents = [d for m in manifests for d in m["documents"]]
+    pages = {d["name"]: [(p["number"], p["status"]) for p in d["pages"]] for d in documents}
+    suspect = [
+        f"{d['name']} page {p['number']}: {w}"
+        for d in documents
+        for p in d["pages"]
+        for w in p["warnings"]
+        if (d["name"], p["number"]) not in KNOWN_WARNINGS or "built-in text" not in w
+    ]
     expected = {p.name: [(n, "ok") for n in range(1, PAPERS[p.stem]["pages"] + 1)] for p in pdfs}
     unmarked = [
         f"{p.stem} page {n}"
@@ -87,10 +99,13 @@ def check_batch(pdfs: list[Path], out: Path) -> None:
         if not (out / f"{p.stem}.md").exists()
         or f"<!-- PDF page {n} -->" not in (out / f"{p.stem}.md").read_text()
     ]
-    ok = code == 0 and pages == expected and not unmarked
+    ok = code == 0 and pages == expected and not unmarked and not suspect
     total = sum(map(len, expected.values()))
     record(
-        "batch", ok, f"{len(pdfs)} papers, {total} pages, client exit {code}, missing {unmarked}"
+        "batch",
+        ok,
+        f"{len(pdfs)} papers, {total} pages, client exit {code}, missing {unmarked}, "
+        f"new warnings {suspect}",
     )
 
 
@@ -142,7 +157,11 @@ def main() -> int:
         return 2
     with tempfile.TemporaryDirectory() as temporary:
         folder = Path(temporary)
-        pdfs, missing = fetch_papers(folder)
+        try:
+            pdfs, missing = fetch_papers(folder)
+        except requests.RequestException as e:
+            record("setup", None, f"arXiv is unavailable: {e}")
+            return 2
         out = folder / "out"
         check_batch(pdfs, out)
         for name in KNOWN_MISMATCHES:

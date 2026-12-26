@@ -22,7 +22,7 @@ from chandra.input import load_pdf_images, parse_range_str
 from chandra.model.schema import BatchInputItem
 from chandra.model.util import detect_repeat_token
 from chandra.model.vllm import generate_vllm
-from chandra.output import parse_markdown
+from chandra.output import parse_html, parse_markdown
 from chandra.settings import settings
 from cog import BaseModel, BaseRunner, Input, Path
 
@@ -191,13 +191,25 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
     return raw
 
 
+def to_markdown(raw: str, headers: bool) -> str:
+    markdown = parse_markdown(raw, include_headers_footers=headers, include_images=False)
+    if not markdown:
+        # chandra returns "" both for a page with nothing to keep and when conversion fails.
+        kept = parse_html(raw, include_headers_footers=headers, include_images=False)
+        if BeautifulSoup(kept, "html.parser").get_text().strip():
+            raise RuntimeError("The page was read, but converting it to Markdown failed")
+    return markdown
+
+
 def check_text(page: Page, raw: str, built_in: Counter, page_ink: float) -> None:
-    found = words(BeautifulSoup(raw, "html.parser").get_text(" "))
-    page.words = found.total()
+    """Compare the built-in text with what the user gets, not with the model's raw answer:
+    figures are dropped on the way. Headers count as found, since dropping them is a choice."""
+    page.words = words(page.markdown).total()
     if not page.markdown:
         blank = page_ink < BLANK_INK
         page.warnings.append("blank page" if blank else "no text found, but the page isn't blank")
     if built_in.total() >= MIN_WORDS_TO_COMPARE:
+        found = words(to_markdown(raw, headers=True))
         share = (built_in & found).total() / built_in.total()
         if share < MIN_TEXT_FOUND:
             page.warnings.append(f"only {share:.0%} of the PDF's built-in text was found")
@@ -304,9 +316,7 @@ class Runner(BaseRunner):
                 raise RuntimeError("Out of time: send fewer pages per call")
             image, built_in = load_page(document.path, page.number - 1)
             raw = generate(image, max_retries, may_continue, page)
-            page.markdown = parse_markdown(
-                raw, include_headers_footers=headers, include_images=False
-            )
+            page.markdown = to_markdown(raw, headers)
             check_text(page, raw, built_in, ink(image))
             page.status = "ok"
         except Exception as e:  # one bad page must not stop the batch

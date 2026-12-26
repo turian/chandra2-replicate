@@ -4,6 +4,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import requests
 from test_predict import make_pdf
 
 import chandra_batch as client
@@ -134,3 +135,21 @@ def test_limits_match_the_model():
     import predict
 
     assert client.MAX_PAGES == predict.MAX_PAGES
+
+
+def test_downloads_survive_a_dropped_connection_and_never_carry_the_token(monkeypatch):
+    seen = []
+
+    def get(url, **kwargs):
+        seen.append(kwargs)
+        if len(seen) == 1:
+            raise requests.ConnectionError("reset")
+        response = requests.Response()
+        response.status_code, response._content = 200, b"zip"
+        return response
+
+    monkeypatch.setattr(client.requests, "get", get)
+    monkeypatch.setattr(client.time, "sleep", lambda s: None)
+    api = client.Replicate("r8_secret")
+    assert api.download("https://replicate.delivery/x/results.zip") == b"zip"
+    assert all("headers" not in kwargs for kwargs in seen)

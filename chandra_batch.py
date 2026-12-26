@@ -57,6 +57,8 @@ class Report:
 
 
 def select_pages(pdf: Path, wanted: str | None) -> list[int]:
+    if pdf.name.startswith("."):
+        raise ValueError("rename it: the model refuses names that start with a dot")
     if pdf.stat().st_size > MAX_BYTES:
         raise ValueError(f"over the {MAX_BYTES // 1_000_000} MB upload limit")
     try:
@@ -121,12 +123,15 @@ class Replicate:
     def download(self, url: str) -> bytes:
         if urlparse(url).hostname == "api.replicate.com":
             return self.call("GET", url, tries=4).content
-        for attempt in range(1, 5):  # another host: never send it the token
-            response = requests.get(url, timeout=300)
-            if response.ok:
+        for attempt in range(1, 6):  # another host: never send it the token
+            try:
+                response = requests.get(url, timeout=300)
+                response.raise_for_status()
                 return response.content
-            time.sleep(2**attempt)
-        raise RuntimeError(f"Download failed: {response.status_code}")
+            except requests.RequestException as e:
+                error = e
+                time.sleep(2**attempt)
+        raise RuntimeError(f"Download failed: {error}")
 
     def predict(self, version: str, inputs: dict, show) -> dict:
         """Start a prediction and wait for it. Cancels it if interrupted, to stop the bill."""
@@ -139,7 +144,10 @@ class Replicate:
                 time.sleep(POLL_S)
                 prediction = self.call("GET", url, tries=6).json()
         except BaseException:
-            self.call("POST", f"{url}/cancel", tries=3)
+            try:
+                self.call("POST", f"{url}/cancel", tries=3)
+            except (RuntimeError, requests.RequestException) as e:
+                print(f"Couldn't cancel; do it at https://replicate.com/p/{prediction['id']}: {e}")
             raise
         return prediction
 
@@ -169,7 +177,7 @@ def run_batch(
     out: Path,
     report: Report,
 ) -> None:
-    uploads = []
+    uploads, where = [], ""
     try:
         for part in batch:
             uploads.append(api.upload(part.pdf))
@@ -182,6 +190,7 @@ def run_batch(
         }
         show = progress_printer(label, sum(len(p.pages) for p in batch))
         prediction = api.predict(version, inputs, show)
+        where = f" (prediction https://replicate.com/p/{prediction['id']}, kept for an hour)"
         report.seconds += (prediction.get("metrics") or {}).get("predict_time") or 0
         if prediction["status"] != "succeeded":
             raise RuntimeError(f"{prediction['status']}: {prediction.get('error')}")
@@ -190,9 +199,9 @@ def run_batch(
         archive = zipfile.ZipFile(io.BytesIO(api.download(prediction["output"]["results"])))
         (out / f"manifest-{prediction['id']}.json").write_text(json.dumps(manifest, indent=2))
         read_results(batch, manifest, archive, report)
-    except (RuntimeError, requests.RequestException) as e:
+    except (RuntimeError, requests.RequestException, zipfile.BadZipFile, KeyError, ValueError) as e:
         for part in batch:
-            report.fail(part.pdf, str(e))
+            report.fail(part.pdf, f"{type(e).__name__}: {e}{where}")
     finally:
         for upload in uploads:
             try:
@@ -273,6 +282,9 @@ def main(argv: list[str]) -> int:
         print(f"{sum(map(len, selected.values()))} pages in {len(batches)} call(s)")
     for number, batch in enumerate(batches, start=1):
         label = f"Call {number}/{len(batches)}"
+        batch = [part for part in batch if part.pdf not in report.broken]
+        if not batch:
+            continue
         run_batch(api, version, batch, options, label, args.out, report)
         remaining = {part.pdf for later in batches[number:] for part in later}
         for pdf in {part.pdf for part in batch} - remaining - report.broken:
