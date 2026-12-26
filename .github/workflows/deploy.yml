@@ -53,12 +53,15 @@ jobs:
       - name: Check that the libraries in the image load together
         run: |
           docker run --rm -i --entrypoint python chandra-batch - <<'EOF'
+          import subprocess
           import torch, torchaudio, torchvision, vllm
           import predict
           builds = {m.__name__: m.__version__ for m in (torch, torchvision, torchaudio)}
           print(builds, torch.version.cuda, vllm.__version__)
           assert torch.version.cuda == "12.8"
           assert all(v.endswith("+cu128") for v in builds.values())
+          python, _, launcher = predict.VLLM  # even `vllm --version` needs a GPU
+          subprocess.run([python, "-c", f"import {launcher}"], check=True)
           EOF
       - name: Check that Replicate's own launch step works in the image
         run: |

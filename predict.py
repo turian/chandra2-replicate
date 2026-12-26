@@ -8,6 +8,7 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,6 +41,8 @@ CONCURRENT_PAGES = 32
 SETUP_WAIT_S = 8 * 60
 STARTUP_TIMEOUT_S = 12 * 60
 VLLM_LOG = FilePath("/tmp/vllm.log")
+# Not plain `vllm`: Cog's image doesn't put installed commands on the PATH.
+VLLM = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 # Replicate kills a run at 30 minutes and its output is lost. No page or retry starts
 # after this, which leaves room for the slowest page (12,384 tokens) to finish.
 RUN_BUDGET_S = 22 * 60
@@ -331,7 +334,7 @@ class Runner(BaseRunner):
         """Chandra's own vLLM settings for an L40S, except a larger --max-model-len:
         theirs (18,000) can't hold a page at the size limit plus 12,384 output tokens."""
         self.log = VLLM_LOG.open("wb")
-        command = ["vllm", "serve", self.weights]
+        command = [*VLLM, "serve", self.weights]
         command += ["--served-model-name", settings.VLLM_MODEL_NAME]
         command += ["--host", "127.0.0.1", "--port", "8000"]
         command += ["--dtype", "bfloat16", "--max-model-len", "20000"]
