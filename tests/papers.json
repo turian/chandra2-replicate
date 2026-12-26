@@ -1,0 +1,13 @@
+{
+  "padp2026": {"pages": 5, "arxiv": "2610.01405v1", "tex": "Main_ICASSP.tex", "sha256": "0ea7238632db13a2517752ba6e057f2c4046d1d2f536a1d6d8274953a5f980f2"},
+  "magron2023": {"pages": 5, "arxiv": "2303.01864v2", "tex": "main.tex", "sha256": "ca453767d39588f81024dfa3e86f2fef2966403c644aa7f79abd22bf048acbfb"},
+  "sturmel2012iss": {"pages": 8, "arxiv": "1202.2075v1", "sha256": "db3f0b1be9b00066aa897e4af3d29c2f37c8ba64deed364f094eb4c010deb2e4"},
+  "feiten1997": {"pages": 17, "sha256": "4ed0f4a791e0b739dc3365b4d24619563ad3d0f329f173a9241d7040dd0668ee"},
+  "juillerat2017": {"pages": 5, "sha256": "f98cad3fae546a819d1650573de5eaca97ed7f609c12aa39d1ef410a8d8f0363"},
+  "laitinen2013": {"pages": 18, "sha256": "dd09d2fc0e552bc720489b05bc50e0e1e31a74a8609bce555ea9e91f6b66a75f"},
+  "lindau2010ch11": {"pages": 23, "sha256": "e3181481090ca23c4c1ec20c39b90c593e35592ae8e8e6ecfa02062f368824ab"},
+  "moore1989": {"pages": 15, "sha256": "2c563ec4495aa35c1095418f04bc4a978bb0ac1883776daa7383a895fb666cc9"},
+  "pobloth2001": {"pages": 4, "sha256": "1c04d3d83b8c55096120819b9fe600266d0cff66e1c79833c9e227abf4d31323"},
+  "sturmel2012": {"pages": 4, "sha256": "24d557e6e9d6a875c820537ff90a0f5edfb57670c619f190b90b144c4297e751"},
+  "vilkamo2014": {"pages": 11, "sha256": "7cee4811ba1e6727e906f7577f0d341dba845f4c520293c00fa17e560da88282"}
+}

@@ -1,0 +1,136 @@
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+from test_predict import make_pdf
+
+import chandra_batch as client
+
+
+def plan(pages, sizes=None):
+    selected = {Path(n): list(range(1, c + 1)) for n, c in pages.items()}
+    batches = client.plan_batches(selected, {p: (sizes or {}).get(p.name, 1) for p in selected})
+    return [[(p.pdf.name, p.pages[0], p.pages[-1], p.first) for p in b] for b in batches]
+
+
+def test_batches_respect_the_page_limit():
+    assert plan({"a": 200, "b": 100, "c": 1}) == [
+        [("a", 1, 200, True), ("b", 1, 100, True)],
+        [("c", 1, 1, True)],
+    ]
+    assert plan({"a": 700, "b": 50}) == [
+        [("a", 1, 300, True)],
+        [("a", 301, 600, False)],
+        [("a", 601, 700, False), ("b", 1, 50, True)],
+    ]
+
+
+def test_batches_respect_the_upload_limit():
+    assert len(plan({"a": 1, "b": 1, "c": 1}, {"a": 60_000_000, "b": 60_000_000})) == 2
+
+
+class FakeReplicate:
+    """Replicate's API, without the network."""
+
+    calls: list = []
+    fail_page = None
+
+    def __init__(self, token):
+        self.outputs = {}
+
+    def latest_version(self):
+        return "v1"
+
+    def upload(self, pdf):
+        return {"id": pdf.name, "urls": {"get": f"https://api.replicate.com/v1/files/{pdf.name}"}}
+
+    def call(self, method, url, **kwargs):
+        FakeReplicate.calls.append((method, url))
+
+    def predict(self, version, inputs, show):
+        FakeReplicate.calls.append(inputs)
+        buffer, documents = io.BytesIO(), []
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, pages in json.loads(inputs["page_ranges"]).items():
+                numbers = [int(p) for p in pages.split(",")]
+                stem = Path(name).stem
+                archive.writestr(
+                    f"{stem}.md", f"> **Note: OCR\n\n{name} {numbers[0]}-{numbers[-1]}\n"
+                )
+                rows = [
+                    {"number": n, "status": "failed", "error": "boom", "warnings": []}
+                    if n == self.fail_page
+                    else {"number": n, "status": "ok", "error": None, "warnings": []}
+                    for n in numbers
+                ]
+                documents.append(
+                    {"name": name, "output": f"{stem}.md", "error": None, "pages": rows}
+                )
+        self.outputs = {"m": json.dumps({"documents": documents}).encode(), "r": buffer.getvalue()}
+        output = {"manifest": "m", "results": "r"}
+        return {"id": "p1", "status": "succeeded", "output": output, "metrics": {"predict_time": 1}}
+
+    def download(self, url):
+        return self.outputs[url]
+
+
+@pytest.fixture
+def replicate(monkeypatch):
+    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8_secret")
+    monkeypatch.setattr(client, "Replicate", FakeReplicate)
+    monkeypatch.setattr(FakeReplicate, "calls", [])
+    monkeypatch.setattr(FakeReplicate, "fail_page", None)
+    return FakeReplicate
+
+
+def test_long_pdf_is_split_and_rejoined(replicate, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(client, "MAX_PAGES", 2)
+    pdf, out = make_pdf(tmp_path / "a.pdf", 5), tmp_path / "out"
+    assert client.main([str(pdf), "--out", str(out)]) == 0
+    assert (out / "a.md").read_text() == "> **Note: OCR\n\na.pdf 1-2\n\na.pdf 3-4\n\na.pdf 5-5\n"
+    assert ("DELETE", "https://api.replicate.com/v1/files/a.pdf") in replicate.calls
+    assert "r8_secret" not in capsys.readouterr().out
+
+
+def test_existing_output_is_skipped_unless_forced(replicate, tmp_path):
+    pdf, out = make_pdf(tmp_path / "a.pdf", 1), tmp_path / "out"
+    out.mkdir()
+    (out / "a.md").write_text("mine")
+    assert client.main([str(pdf), "--out", str(out)]) == 0
+    assert (out / "a.md").read_text() == "mine" and not replicate.calls
+    assert client.main([str(pdf), "--out", str(out), "--force"]) == 0
+    assert (out / "a.md").read_text() != "mine"
+
+
+def test_failures_exit_1_but_good_pdfs_are_written(replicate, tmp_path, monkeypatch, capsys):
+    broken, out = tmp_path / "broken.pdf", tmp_path / "out"
+    broken.write_bytes(b"nope")
+    good = make_pdf(tmp_path / "good.pdf", 2)
+    assert client.main([str(broken), str(good), "--out", str(out)]) == 1
+    assert [p.name for p in out.glob("*.md")] == ["good.md"]
+    assert "broken.pdf" in capsys.readouterr().err
+
+    monkeypatch.setattr(replicate, "fail_page", 2)
+    assert client.main([str(good), "--out", str(out), "--force"]) == 1
+    assert "good.pdf page 2: boom" in capsys.readouterr().err
+
+
+def test_page_selection(replicate, tmp_path):
+    pdf, out = make_pdf(tmp_path / "a.pdf", 5), str(tmp_path / "out")
+    assert client.main([str(pdf), "--out", out, "--pages", "a.pdf=2,4-5"]) == 0
+    inputs = next(c for c in replicate.calls if isinstance(c, dict))
+    assert json.loads(inputs["page_ranges"]) == {"a.pdf": "2,4,5"}
+    assert client.main([str(pdf), "--out", out, "--force", "--pages", "a.pdf=9"]) == 1
+
+
+def test_missing_token(monkeypatch, tmp_path):
+    monkeypatch.delenv("REPLICATE_API_TOKEN", raising=False)
+    assert client.main([str(make_pdf(tmp_path / "a.pdf", 1)), "--out", str(tmp_path / "o")]) == 2
+
+
+def test_limits_match_the_model():
+    import predict
+
+    assert client.MAX_PAGES == predict.MAX_PAGES

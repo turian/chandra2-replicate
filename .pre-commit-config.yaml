@@ -1,0 +1,16 @@
+---
+repos:
+    - repo: https://github.com/astral-sh/ruff-pre-commit
+      rev: v0.14.9
+      hooks:
+          - id: ruff-check
+          - id: ruff-format
+    - repo: https://github.com/adrienverge/yamllint.git
+      rev: v1.37.1
+      hooks:
+          - id: yamllint
+            exclude: ^\.github/
+            args:
+                - --strict
+                - -d
+                - "{extends: default, rules: {line-length: disable}}"

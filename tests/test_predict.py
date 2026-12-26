@@ -1,0 +1,190 @@
+import json
+import zipfile
+
+import pytest
+from chandra.model.schema import GenerationResult
+from fpdf import FPDF
+
+import predict
+
+SENTENCE = "Reconstruction preserves magnitude while perturbing phase between neighbouring bands. "
+
+
+def make_pdf(path, pages, password=None, text=SENTENCE * 6):
+    """Page n is 200 + n mm wide, so a fake model can tell pages apart by image width."""
+    pdf = FPDF()
+    pdf.set_font("Helvetica", size=11)
+    if password:
+        pdf.set_encryption(owner_password="owner", user_password=password)
+    for n in range(1, pages + 1):
+        pdf.add_page(format=(200 + n, 280))
+        if text:
+            pdf.multi_cell(0, 6, f"Page {n}. {text}")
+    pdf.output(str(path))
+    return path
+
+
+def html(text):
+    return f'<div data-bbox="0 0 9 9" data-label="Text"><p>{text}</p></div>'
+
+
+class Model:
+    """Stands in for vLLM. `answers` maps a page number to its successive answers."""
+
+    def __init__(self, answers=None):
+        self.answers = answers or {}
+        self.calls = []
+
+    def __call__(self, batch, max_retries, temperature, top_p):
+        number = round(batch[0].image.width / 192 * 25.4) - 200
+        self.calls.append((number, temperature, top_p))
+        queue = self.answers.get(number)
+        answer = (queue.pop(0) if len(queue) > 1 else queue[0]) if queue else None
+        if answer == "error":
+            return [GenerationResult(raw="", token_count=0, error=True)]
+        if answer is None:
+            answer = html(f"Page {number}. {SENTENCE * 6}")
+        return [GenerationResult(raw=answer, token_count=100)]
+
+
+@pytest.fixture
+def convert(monkeypatch):
+    def run(pdfs, answers=None, **options):
+        model = Model(answers)
+        monkeypatch.setattr(predict, "generate_vllm", model)
+        monkeypatch.setattr(predict.time, "sleep", lambda s: None)
+        monkeypatch.setattr(predict.Runner, "server_running", lambda self: True)
+        monkeypatch.setattr(predict, "version", lambda package: "test")
+        inputs = {
+            "page_ranges": "",
+            "page_markers": True,
+            "include_headers_footers": False,
+            "ocr_warning": True,
+            "max_retries": 2,
+            "filenames": "",
+        }
+        output = predict.Runner().run(pdfs=pdfs, **{**inputs, **options})
+        archive = zipfile.ZipFile(output.results)
+        texts = {n: archive.read(n).decode() for n in archive.namelist()}
+        documents = json.loads(open(output.manifest).read())["documents"]
+        return texts, {d["name"]: d for d in documents}, model
+
+    return run
+
+
+def test_pages_stay_in_order_across_pdfs(convert, tmp_path):
+    texts, documents, _ = convert(
+        [make_pdf(tmp_path / "a.pdf", 40), make_pdf(tmp_path / "b.pdf", 3)]
+    )
+    assert set(texts) == {"a.md", "b.md"}
+    for name, count in (("a.md", 40), ("b.md", 3)):
+        positions = [
+            texts[name].index(f"<!-- PDF page {n} -->\n\nPage {n}.") for n in range(1, count + 1)
+        ]
+        assert positions == sorted(positions)
+    assert texts["a.md"].startswith("> **Note: this file was made by OCR")
+    assert all(p["status"] == "ok" and not p["warnings"] for p in documents["a.pdf"]["pages"])
+
+
+def test_page_ranges_keep_pdf_page_numbers(convert, tmp_path):
+    texts, documents, model = convert(
+        [make_pdf(tmp_path / "a.pdf", 9)], page_ranges='{"a.pdf": "7-8, 2"}', page_markers=False
+    )
+    assert [p["number"] for p in documents["a.pdf"]["pages"]] == [2, 7, 8]
+    assert sorted(c[0] for c in model.calls) == [2, 7, 8]
+    assert "<!--" not in texts["a.md"]
+
+
+@pytest.mark.parametrize(
+    "ranges", ['{"other.pdf": "1"}', '{"a.pdf": "0"}', '{"a.pdf": "5-2"}', '{"a.pdf": ""}', "[1]"]
+)
+def test_bad_page_ranges_are_rejected(ranges):
+    with pytest.raises(ValueError):
+        predict.parse_page_ranges(ranges, ["a.pdf"])
+
+
+def test_names():
+    assert predict.resolve_names(["/t/x1", "/t/x2"], '["a.pdf", "b.pdf"]') == ["a.pdf", "b.pdf"]
+    for bad in (
+        '["a.pdf", "A.PDF"]',
+        '["a.pdf"]',
+        '["../a.pdf", "b.pdf"]',
+        '["", "b.pdf"]',
+        '"ab"',
+    ):
+        with pytest.raises(ValueError):
+            predict.resolve_names(["/t/x1", "/t/x2"], bad)
+    with pytest.raises(ValueError, match="Duplicate"):
+        predict.resolve_names(["/1/a.pdf", "/2/a.pdf"], "")
+
+
+def test_a_failed_page_is_marked_and_the_rest_finish(convert, tmp_path):
+    texts, documents, model = convert([make_pdf(tmp_path / "a.pdf", 8)], {7: ["error"]})
+    assert "**[OCR FAILED: page 7]**" in texts["a.md"]
+    assert "Page 8." in texts["a.md"]
+    pages = documents["a.pdf"]["pages"]
+    assert [p["status"] for p in pages] == ["ok"] * 6 + ["failed", "ok"]
+    assert pages[6]["retries"] == 2
+    assert len([c for c in model.calls if c[0] == 7]) == 3
+
+
+def test_a_looping_page_is_retried_on_chandras_schedule(convert, tmp_path):
+    loop = html("start " + "again and " * 60)[: -len("</p></div>")]
+    _, documents, model = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [loop, loop, None]})
+    assert model.calls == [(1, 0.0, 0.1), (1, 0.2, 0.95), (1, 0.4, 0.95)]
+    page = documents["a.pdf"]["pages"][0]
+    assert (page["status"], page["retries"], page["warnings"]) == ("ok", 2, [])
+
+    _, documents, _ = convert([tmp_path / "a.pdf"], {1: [loop]}, max_retries=1)
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
+
+
+def test_broken_and_encrypted_pdfs_dont_stop_the_batch(convert, tmp_path):
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"%PDF-1.7 not really")
+    locked = make_pdf(tmp_path / "locked.pdf", 1, password="secret")
+    texts, documents, _ = convert([broken, make_pdf(tmp_path / "good.pdf", 2), locked])
+    assert set(texts) == {"good.md"}
+    assert documents["broken.pdf"]["error"]
+    assert "encrypted" in documents["locked.pdf"]["error"]
+    assert documents["locked.pdf"]["output"] is None
+
+
+def test_the_call_fails_only_if_every_page_fails(convert, tmp_path):
+    with pytest.raises(RuntimeError, match="a.pdf page 1"):
+        convert([make_pdf(tmp_path / "a.pdf", 1)], {1: ["error"]})
+
+
+def test_too_many_pages(convert, tmp_path, monkeypatch):
+    monkeypatch.setattr(predict, "MAX_PAGES", 2)
+    with pytest.raises(ValueError, match="3 pages"):
+        convert([make_pdf(tmp_path / "a.pdf", 3)])
+
+
+def test_page_warnings(convert, tmp_path):
+    half = html(f"Page 2. {'Entirely different content appears instead. ' * 8}")
+    _, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 3)], {2: [half], 3: [html("Hi")]})
+    first, second, third = (p["warnings"] for p in documents["a.pdf"]["pages"])
+    assert first == []
+    assert [w for w in second if "built-in text" in w]
+    assert [w for w in third if "far less text" in w]
+
+    blank = '<div data-bbox="0 0 9 9" data-label="Blank-Page"></div>'
+    _, documents, _ = convert([make_pdf(tmp_path / "b.pdf", 1, text="")], {1: [blank]})
+    assert documents["b.pdf"]["pages"][0]["warnings"] == ["blank page"]
+    _, documents, _ = convert([tmp_path / "a.pdf"], {1: [blank]}, page_ranges='{"a.pdf": "1"}')
+    assert "no text found, but the page isn't blank" in documents["a.pdf"]["pages"][0]["warnings"]
+
+
+def test_token_limit_warning(monkeypatch):
+    answer = GenerationResult(raw="x y z", token_count=predict.settings.MAX_OUTPUT_TOKENS)
+    monkeypatch.setattr(predict, "generate_vllm", lambda *a, **k: [answer])
+    page = predict.Page(number=1)
+    predict.generate(None, 0, lambda: True, page)
+    assert "token limit" in page.warnings[0]
+
+
+def test_out_of_time_pages_fail_without_calling_the_model(convert, tmp_path, monkeypatch):
+    monkeypatch.setattr(predict, "RUN_BUDGET_S", -1)
+    with pytest.raises(RuntimeError, match="Out of time"):
+        convert([make_pdf(tmp_path / "a.pdf", 1)])

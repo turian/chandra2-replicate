@@ -1,0 +1,9 @@
+# For tests only: the light part of the model image, at the same versions (no vLLM, no torch).
+-c requirements.txt
+chandra-ocr
+cog==0.23.1
+fpdf2==2.8.5
+pypdfium2
+pytest==9.0.2
+requests
+ruff==0.14.9

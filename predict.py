@@ -1,0 +1,382 @@
+"""Chandra 2 on Replicate: many PDFs in, one Markdown file per PDF out."""
+
+import json
+import re
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.request
+import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from importlib.metadata import version
+from pathlib import Path as FilePath
+
+import pypdfium2 as pdfium
+from bs4 import BeautifulSoup
+from chandra.input import load_pdf_images, parse_range_str
+from chandra.model.schema import BatchInputItem
+from chandra.model.util import detect_repeat_token
+from chandra.model.vllm import generate_vllm
+from chandra.output import parse_markdown
+from chandra.settings import settings
+from cog import BaseModel, BaseRunner, Input, Path
+
+MODEL_ID = "datalab-to/chandra-ocr-2"
+MODEL_REVISION = "f656dff3516a3ead1bb03bd8abc81ee76ad3170a"
+
+MAX_PAGES = 300
+CONCURRENT_PAGES = 32
+SETUP_TIMEOUT_S = 15 * 60
+# Replicate kills a run at 30 minutes and its output is lost. No page or retry starts
+# after this, which leaves room for the slowest page (12,384 tokens) to finish.
+RUN_BUDGET_S = 22 * 60
+
+MIN_TEXT_FOUND = 0.70
+MIN_WORDS_TO_COMPARE = 30
+FAR_LESS_TEXT = 0.25
+BLANK_INK = 0.0005
+
+OCR_WARNING = (
+    "> **Note: this file was made by OCR (Chandra 2), so it may contain errors, "
+    "particularly in the math.** Check any equation or number you rely on against "
+    "the PDF."
+)
+
+# pdfium is not thread-safe, so every call into it holds this lock.
+PDFIUM_LOCK = threading.Lock()
+
+
+class Output(BaseModel):
+    results: Path
+    manifest: Path
+
+
+@dataclass
+class Page:
+    number: int  # as in the PDF, from 1
+    status: str = "pending"  # then "ok" or "failed"
+    retries: int = 0
+    tokens: int = 0
+    seconds: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
+    markdown: str = ""
+    words: int = 0
+
+
+@dataclass
+class Document:
+    name: str
+    path: str
+    pages: list[Page] = field(default_factory=list)
+    error: str | None = None
+
+
+def resolve_names(paths, filenames: str) -> list[str]:
+    """The original PDF names: `filenames` if given, else the uploaded files' names."""
+    names = json.loads(filenames) if filenames.strip() else [FilePath(p).name for p in paths]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise ValueError('filenames must be a JSON list of names, such as ["a.pdf", "b.pdf"]')
+    if len(names) != len(paths):
+        raise ValueError(f"filenames has {len(names)} names for {len(paths)} PDFs")
+    for name in names:
+        if not name or name.startswith(".") or re.search(r"[/\\\x00-\x1f]", name):
+            raise ValueError(f"Not a plain file name: {name!r}")
+    stems = Counter(FilePath(n).stem.casefold() for n in names)
+    duplicates = [n for n in names if stems[FilePath(n).stem.casefold()] > 1]
+    if duplicates:
+        raise ValueError(f"Duplicate PDF names: {duplicates}. Rename them, or set filenames.")
+    return names
+
+
+def parse_page_ranges(page_ranges: str, names: list[str]) -> dict[str, list[int]]:
+    """{"a.pdf": "2-4,9"} to {"a.pdf": [1, 2, 3, 8]}."""
+    ranges = json.loads(page_ranges) if page_ranges.strip() else {}
+    if not isinstance(ranges, dict) or not all(isinstance(r, str) for r in ranges.values()):
+        raise ValueError('page_ranges must be JSON, such as {"lindau.pdf": "197-219"}')
+    unknown = sorted(set(ranges) - set(names))
+    if unknown:
+        raise ValueError(f"page_ranges names PDFs that were not sent: {unknown}")
+    parsed = {name: parse_range_str(text) for name, text in ranges.items()}
+    empty = [name for name, pages in parsed.items() if not pages]
+    if empty:
+        raise ValueError(f"page_ranges selects no pages for: {empty}")
+    return parsed
+
+
+def open_document(path: str, name: str, wanted: list[int] | None) -> Document:
+    """Count and select pages. A PDF that can't be opened gets an error, not an exception."""
+    document = Document(name=name, path=str(path))
+    try:
+        with PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(path)
+            count = len(pdf)
+            pdf.close()
+    except pdfium.PdfiumError as e:
+        reason = "it is encrypted" if "password" in str(e).lower() else str(e)
+        document.error = f"Can't open this PDF: {reason}"
+        return document
+    indices = range(count) if wanted is None else wanted
+    if wanted and wanted[-1] >= count:
+        document.error = f"Page {wanted[-1] + 1} was requested, but the PDF has {count} pages"
+    elif not count:
+        document.error = "The PDF has no pages"
+    else:
+        document.pages = [Page(number=i + 1) for i in indices]
+    return document
+
+
+def words(text: str) -> Counter:
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"[-\xad\x02\ufffe]\s*\r?\n\s*", "", text)  # rejoin hyphenated words
+    return Counter(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+
+def load_page(path: str, index: int):
+    """The page image, exactly as Chandra's own CLI renders it, and the built-in text."""
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(path)
+        try:
+            text = pdf[index].get_textpage().get_text_bounded()
+        finally:
+            pdf.close()
+        return load_pdf_images(path, page_range=[index])[0], words(text)
+
+
+def ink(image) -> float:
+    """Share of dark pixels."""
+    histogram = image.convert("L").histogram()
+    return sum(histogram[:128]) / sum(histogram)
+
+
+def repeats(raw: str) -> bool:
+    """The repetition test inside chandra's generate_vllm."""
+    return detect_repeat_token(raw) or (len(raw) > 50 and detect_repeat_token(raw, cut_from_end=50))
+
+
+def generate(image, max_retries: int, may_retry, page: Page) -> str:
+    """OCR one image with chandra's own retry schedule, recording what happened.
+
+    generate_vllm has this loop inside, but doesn't say how often it retried.
+    """
+    raw, attempt = None, 0
+    while True:
+        temperature = min(0.2 * attempt, 0.8)
+        result = generate_vllm(
+            [BatchInputItem(image=image)],
+            max_retries=0,
+            temperature=temperature,
+            top_p=0.95 if attempt else 0.1,
+        )[0]
+        if not result.error:
+            raw, page.tokens = result.raw, result.token_count
+        looping = not result.error and repeats(result.raw)
+        if not (result.error or looping) or attempt >= max_retries or not may_retry():
+            break
+        attempt += 1
+        if result.error:
+            time.sleep(2 * attempt)
+    page.retries = attempt
+    if raw is None:
+        raise RuntimeError("vLLM returned an error on every try")
+    if page.tokens >= settings.MAX_OUTPUT_TOKENS:
+        page.warnings.append("hit the token limit, so the end of the page may be missing")
+    if repeats(raw):
+        page.warnings.append("kept repeating itself")
+    return raw
+
+
+def check_text(page: Page, raw: str, built_in: Counter, page_ink: float) -> None:
+    found = words(BeautifulSoup(raw, "html.parser").get_text(" "))
+    page.words = found.total()
+    if not page.markdown:
+        blank = page_ink < BLANK_INK
+        page.warnings.append("blank page" if blank else "no text found, but the page isn't blank")
+    if built_in.total() >= MIN_WORDS_TO_COMPARE:
+        share = (built_in & found).total() / built_in.total()
+        if share < MIN_TEXT_FOUND:
+            page.warnings.append(f"only {share:.0%} of the PDF's built-in text was found")
+
+
+def check_length(document: Document) -> None:
+    """Flag pages with far less text than is typical for the document."""
+    done = [p for p in document.pages if p.status == "ok" and p.markdown]
+    if len(done) < 3:
+        return
+    typical = statistics.median(p.words for p in done)
+    for page in done:
+        if page.words < FAR_LESS_TEXT * typical:
+            page.warnings.append(
+                f"far less text than expected: {page.words} words, typically {typical:.0f}"
+            )
+
+
+def render_markdown(document: Document, page_markers: bool, ocr_warning: bool) -> str:
+    parts = [OCR_WARNING] if ocr_warning else []
+    for page in document.pages:
+        if page_markers:
+            parts.append(f"<!-- PDF page {page.number} -->")
+        if page.status == "ok":
+            parts.append(page.markdown)
+        else:
+            parts.append(f"**[OCR FAILED: page {page.number}]**")
+    return "\n\n".join(p for p in parts if p) + "\n"
+
+
+def build_manifest(documents: list[Document], seconds: float) -> dict:
+    code = FilePath(__file__).with_name("code_version.txt")
+    return {
+        "model": MODEL_ID,
+        "model_revision": MODEL_REVISION,
+        "code_version": code.read_text().strip() if code.exists() else "unknown",
+        "chandra_ocr_version": version("chandra-ocr"),
+        "vllm_version": version("vllm"),
+        "seconds": round(seconds, 1),
+        "documents": [
+            {
+                "name": d.name,
+                "output": None if d.error else f"{FilePath(d.name).stem}.md",
+                "error": d.error,
+                "pages": [
+                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words")}
+                    for p in d.pages
+                ],
+            }
+            for d in documents
+        ],
+    }
+
+
+class Runner(BaseRunner):
+    def setup(self) -> None:
+        from huggingface_hub import snapshot_download
+
+        self.weights = snapshot_download(MODEL_ID, revision=MODEL_REVISION)
+        self.start_server()
+
+    def start_server(self) -> None:
+        """Chandra's own vLLM settings for an L40S, except a larger --max-model-len:
+        theirs (18,000) can't hold a page at the size limit plus 12,384 output tokens."""
+        self.log = open("/tmp/vllm.log", "wb")
+        command = ["vllm", "serve", self.weights]
+        command += ["--served-model-name", settings.VLLM_MODEL_NAME]
+        command += ["--host", "127.0.0.1", "--port", "8000"]
+        command += ["--dtype", "bfloat16", "--max-model-len", "20000"]
+        command += ["--max-num-seqs", str(CONCURRENT_PAGES), "--max-num-batched-tokens", "4096"]
+        command += ["--gpu-memory-utilization", "0.85", "--enable-prefix-caching"]
+        pixels = {"min_pixels": 3136, "max_pixels": 6291456}
+        command += ["--mm-processor-kwargs", json.dumps(pixels)]
+        self.server = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + SETUP_TIMEOUT_S
+        while True:
+            try:
+                urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5).close()
+                return
+            except OSError:
+                pass
+            stopped = not self.server_running()
+            if stopped or time.monotonic() > deadline:
+                self.server.kill()
+                tail = FilePath("/tmp/vllm.log").read_text(errors="replace")[-4000:]
+                raise RuntimeError(f"vLLM {'stopped' if stopped else 'timed out'}:\n{tail}")
+            time.sleep(1)
+
+    def server_running(self) -> bool:
+        return self.server.poll() is None
+
+    def convert_page(
+        self, document: Document, page: Page, max_retries: int, headers: bool, deadline: float
+    ) -> None:
+        started = time.monotonic()
+
+        def may_continue() -> bool:
+            return self.server_running() and time.monotonic() < deadline
+
+        try:
+            if not self.server_running():
+                raise RuntimeError("vLLM stopped")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Out of time: send fewer pages per call")
+            image, built_in = load_page(document.path, page.number - 1)
+            raw = generate(image, max_retries, may_continue, page)
+            page.markdown = parse_markdown(
+                raw, include_headers_footers=headers, include_images=False
+            )
+            check_text(page, raw, built_in, ink(image))
+            page.status = "ok"
+        except Exception as e:  # one bad page must not stop the batch
+            page.status, page.error = "failed", f"{type(e).__name__}: {e}"
+        page.seconds = round(time.monotonic() - started, 1)
+
+    def run(
+        self,
+        pdfs: list[Path] = Input(description="PDFs to convert"),
+        page_ranges: str = Input(
+            description='Pages to convert, as JSON, such as {"lindau.pdf": "197-219"}. '
+            "PDFs not listed are converted in full.",
+            default="",
+        ),
+        page_markers: bool = Input(description="Add <!-- PDF page N -->", default=True),
+        include_headers_footers: bool = Input(
+            description="Keep running headers and footers", default=False
+        ),
+        ocr_warning: bool = Input(
+            description="Start each file with a note that it was made by OCR", default=True
+        ),
+        max_retries: int = Input(
+            description="Retries for a page that loops or fails", default=6, ge=0, le=10
+        ),
+        filenames: str = Input(
+            description="The PDFs' original names, as a JSON list in the same order. "
+            "Uploads can lose their names.",
+            default="",
+        ),
+    ) -> Output:
+        started = time.monotonic()
+        names = resolve_names(pdfs, filenames)
+        ranges = parse_page_ranges(page_ranges, names)
+        documents = [open_document(p, n, ranges.get(n)) for p, n in zip(pdfs, names)]
+        jobs = [(d, p) for d in documents for p in d.pages]
+        if len(jobs) > MAX_PAGES:
+            raise ValueError(f"{len(jobs)} pages is over the limit of {MAX_PAGES} per call")
+        for document in documents:
+            if document.error:
+                print(f"{document.name}: {document.error}")
+        if jobs and not self.server_running():
+            self.start_server()
+
+        deadline = started + RUN_BUDGET_S
+        pool = ThreadPoolExecutor(CONCURRENT_PAGES)
+        try:
+            print(f"PROGRESS 0/{len(jobs)}", flush=True)
+            futures = [
+                pool.submit(self.convert_page, d, p, max_retries, include_headers_footers, deadline)
+                for d, p in jobs
+            ]
+            for done, future in enumerate(as_completed(futures), start=1):
+                future.result()
+                print(f"PROGRESS {done}/{len(jobs)}", flush=True)
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+        if not any(p.status == "ok" for _, p in jobs):
+            reasons = [f"{d.name}: {d.error}" for d in documents if d.error]
+            reasons += [f"{d.name} page {p.number}: {p.error}" for d, p in jobs]
+            raise RuntimeError("No page could be converted. " + "; ".join(reasons[:10]))
+
+        out = FilePath(tempfile.mkdtemp())
+        with zipfile.ZipFile(out / "results.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            for document in documents:
+                if document.error:
+                    continue
+                check_length(document)
+                text = render_markdown(document, page_markers, ocr_warning)
+                archive.writestr(f"{FilePath(document.name).stem}.md", text)
+        manifest = build_manifest(documents, time.monotonic() - started)
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+        return Output(results=Path(out / "results.zip"), manifest=Path(out / "manifest.json"))
