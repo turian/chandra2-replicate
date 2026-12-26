@@ -60,6 +60,10 @@ jobs:
           assert torch.version.cuda == "12.8"
           assert all(v.endswith("+cu128") for v in builds.values())
           EOF
+      - name: Check that Replicate's own launch step works in the image
+        run: |
+          wheel=https://github.com/replicate/hf_transfer/releases/download/v0.1.9.dev1/hf_transfer-0.1.9.dev1-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+          docker run --rm --entrypoint python chandra-batch -m pip install "$wheel"
       - name: Check that the image starts and says why it can't load the model here
         run: |
           cd "$RUNNER_TEMP"  # keep these files out of the image

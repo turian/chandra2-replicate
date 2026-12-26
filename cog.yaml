@@ -10,4 +10,9 @@ build:
     sdk_version: "0.23.1"
     python_requirements: requirements.txt
 
+# Before it starts a model, Replicate runs `python -m pip install` in the container and
+# exits if that fails. The Python Cog installs here refuses it unless told otherwise.
+environment:
+    - PIP_BREAK_SYSTEM_PACKAGES=1
+
 run: predict.py:Runner
