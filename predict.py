@@ -340,7 +340,7 @@ class Runner(BaseRunner):
         started = time.monotonic()
         names = resolve_names(pdfs, filenames)
         ranges = parse_page_ranges(page_ranges, names)
-        documents = [open_document(p, n, ranges.get(n)) for p, n in zip(pdfs, names)]
+        documents = [open_document(p, n, ranges.get(n)) for p, n in zip(pdfs, names, strict=True)]
         jobs = [(d, p) for d in documents for p in d.pages]
         if len(jobs) > MAX_PAGES:
             raise ValueError(f"{len(jobs)} pages is over the limit of {MAX_PAGES} per call")
