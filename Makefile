@@ -17,7 +17,7 @@ lock: ## Regenerate requirements.txt; vLLM's own dependencies stay at its releas
 	echo 'vllm==0.17.0' | uv pip compile - --python-version 3.12 --python-platform x86_64-manylinux_2_31 --exclude-newer 2026-03-20 --no-annotate --no-header -o /tmp/vllm.lock
 	printf 'vllm==0.17.0\nchandra-ocr==0.3.0\n' | uv pip compile - -c /tmp/vllm.lock --python-version 3.12 --python-platform x86_64-manylinux_2_31 --exclude-newer 2026-12-12 --no-annotate --no-header -o requirements.txt
 
-verify: ## Check the published model on real papers; costs about $0.20 (PAPERS_DIR=folder for all 11)
+verify: ## Check the published model on real papers; costs about 30 cents (PAPERS_DIR=folder for all 11)
 	uv run tests/verify.py
 
 check: verify

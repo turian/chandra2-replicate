@@ -3,6 +3,9 @@ image: r8.im/turian/chandra-batch
 
 build:
     gpu: true
+    # What the locked torch and vLLM wheels are built for. Left alone, Cog picks 13.0 and
+    # installs a torchvision that refuses to load next to them.
+    cuda: "12.8"
     python_version: "3.12"
     sdk_version: "0.23.1"
     python_requirements: requirements.txt

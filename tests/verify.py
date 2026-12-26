@@ -34,10 +34,11 @@ PAPERS = json.loads((ROOT / "tests" / "papers.json").read_text())
 # Magron 8 and 9 (eqs. 9 and 10) are real errors: lost magnitude bars. The other four are
 # differences in layout, or equations the paper prints another way.
 KNOWN_MISMATCHES = {"padp2026": set(), "magron2023": {8, 9, 18, 20, 21, 22}}
-# Pages whose built-in text is partly inside figures, which are left out.
-KNOWN_WARNINGS = {
+# Pages that are mostly figures, which are left out. They may warn about missing or little text.
+FIGURE_PAGES = {
     ("feiten1997.pdf", 1),
     ("feiten1997.pdf", 12),
+    ("laitinen2013.pdf", 14),
     ("laitinen2013.pdf", 15),
     ("moore1989.pdf", 12),
 }
@@ -89,7 +90,8 @@ def check_batch(pdfs: list[Path], out: Path) -> None:
         for d in documents
         for p in d["pages"]
         for w in p["warnings"]
-        if (d["name"], p["number"]) not in KNOWN_WARNINGS or "built-in text" not in w
+        if (d["name"], p["number"]) not in FIGURE_PAGES
+        or not ("built-in text" in w or "far less text" in w)
     ]
     expected = {p.name: [(n, "ok") for n in range(1, PAPERS[p.stem]["pages"] + 1)] for p in pdfs}
     unmarked = [
