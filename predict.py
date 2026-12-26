@@ -1,8 +1,11 @@
 """Chandra 2 on Replicate: many PDFs in, one Markdown file per PDF out."""
 
+import contextlib
 import json
+import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -294,6 +297,7 @@ class Runner(BaseRunner):
 
     def begin_startup(self) -> None:
         self.startup_error = None
+        VLLM_LOG.unlink(missing_ok=True)
         self.startup = threading.Thread(target=self.start_up, daemon=True)
         self.startup.start()
 
@@ -316,7 +320,9 @@ class Runner(BaseRunner):
         if not self.startup.is_alive() and (self.startup_error or not self.server_running()):
             print(f"Restarting the model. Before: {self.startup_error or 'vLLM stopped'}")
             self.begin_startup()
-        self.startup.join(STARTUP_TIMEOUT_S)
+        deadline = time.monotonic() + STARTUP_TIMEOUT_S
+        while self.startup.is_alive() and time.monotonic() < deadline:
+            self.startup.join(1)  # short, because a cancelled call can't interrupt a join
         if self.startup.is_alive() or self.startup_error:
             reason = self.startup_error or "Still starting"
             raise RuntimeError(f"The model didn't start. {reason}\n{describe_machine()}")
@@ -333,7 +339,9 @@ class Runner(BaseRunner):
         command += ["--gpu-memory-utilization", "0.85", "--enable-prefix-caching"]
         pixels = {"min_pixels": 3136, "max_pixels": 6291456}
         command += ["--mm-processor-kwargs", json.dumps(pixels)]
-        self.server = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT)
+        self.server = subprocess.Popen(
+            command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True
+        )
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
         while True:
             try:
@@ -343,7 +351,9 @@ class Runner(BaseRunner):
                 pass
             stopped = not self.server_running()
             if stopped or time.monotonic() > deadline:
-                self.server.kill()
+                with contextlib.suppress(ProcessLookupError):  # its workers hold GPU memory
+                    os.killpg(self.server.pid, signal.SIGKILL)
+                self.server.wait()
                 raise RuntimeError(f"vLLM {'stopped' if stopped else 'timed out'}")
             time.sleep(1)
 
