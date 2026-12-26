@@ -153,3 +153,21 @@ def test_downloads_survive_a_dropped_connection_and_never_carry_the_token(monkey
     api = client.Replicate("r8_secret")
     assert api.download("https://replicate.delivery/x/results.zip") == b"zip"
     assert all("headers" not in kwargs for kwargs in seen)
+
+
+def test_gives_up_and_cancels_when_a_call_never_starts(monkeypatch):
+    calls = []
+
+    class Response:
+        def json(self):
+            return {"id": "p1", "status": "starting"}
+
+    def call(self, method, url, **kwargs):
+        calls.append((method, url.rsplit("/", 1)[-1]))
+        return Response()
+
+    monkeypatch.setattr(client.Replicate, "call", call)
+    monkeypatch.setattr(client, "START_LIMIT_S", -1)
+    with pytest.raises(RuntimeError, match="Not started"):
+        client.Replicate("token").predict("v1", {}, lambda prediction: None)
+    assert calls == [("POST", "predictions"), ("POST", "cancel")]

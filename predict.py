@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -31,7 +32,11 @@ MODEL_REVISION = "f656dff3516a3ead1bb03bd8abc81ee76ad3170a"
 
 MAX_PAGES = 300
 CONCURRENT_PAGES = 32
-SETUP_TIMEOUT_S = 15 * 60
+# Replicate disables a version whose setup() fails or takes 10 minutes, and its API never
+# says why. So setup() stops waiting before that, and run() reports what went wrong.
+SETUP_WAIT_S = 8 * 60
+STARTUP_TIMEOUT_S = 12 * 60
+VLLM_LOG = FilePath("/tmp/vllm.log")
 # Replicate kills a run at 30 minutes and its output is lost. No page or retry starts
 # after this, which leaves room for the slowest page (12,384 tokens) to finish.
 RUN_BUDGET_S = 22 * 60
@@ -264,17 +269,62 @@ def build_manifest(documents: list[Document], seconds: float) -> dict:
     }
 
 
-class Runner(BaseRunner):
-    def setup(self) -> None:
-        from huggingface_hub import snapshot_download
+def describe_machine() -> str:
+    """What to know about the machine when the model won't start."""
+    try:
+        query = "--query-gpu=name,driver_version,memory.used,memory.total"
+        command = ["nvidia-smi", query, "--format=csv,noheader"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        gpu = (result.stdout + result.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        gpu = f"nvidia-smi failed: {e}"
+    log = VLLM_LOG.read_text(errors="replace")[-6000:] if VLLM_LOG.exists() else "(none)"
+    free = shutil.disk_usage("/tmp").free / 1e9
+    return f"GPU: {gpu}\nFree disk: {free:.0f} GB\nvLLM log:\n{log}"
 
-        self.weights = snapshot_download(MODEL_ID, revision=MODEL_REVISION)
-        self.start_server()
+
+class Runner(BaseRunner):
+    server: subprocess.Popen | None = None
+    startup: threading.Thread | None = None
+    startup_error: str | None = None
+
+    def setup(self) -> None:
+        self.begin_startup()
+        self.startup.join(SETUP_WAIT_S)
+
+    def begin_startup(self) -> None:
+        self.startup_error = None
+        self.startup = threading.Thread(target=self.start_up, daemon=True)
+        self.startup.start()
+
+    def start_up(self) -> None:
+        started = time.monotonic()
+        try:
+            from huggingface_hub import snapshot_download
+
+            self.weights = snapshot_download(MODEL_ID, revision=MODEL_REVISION)
+            print(f"Weights ready after {time.monotonic() - started:.0f} s", flush=True)
+            self.start_server()
+            print(f"Model ready after {time.monotonic() - started:.0f} s", flush=True)
+        except Exception as e:  # run() reports it
+            seconds = time.monotonic() - started
+            self.startup_error = f"{type(e).__name__} after {seconds:.0f} s: {e}"
+            print(self.startup_error, flush=True)
+
+    def require_server(self) -> None:
+        """Wait for a startup still under way; restart a server that failed or died."""
+        if not self.startup.is_alive() and (self.startup_error or not self.server_running()):
+            print(f"Restarting the model. Before: {self.startup_error or 'vLLM stopped'}")
+            self.begin_startup()
+        self.startup.join(STARTUP_TIMEOUT_S)
+        if self.startup.is_alive() or self.startup_error:
+            reason = self.startup_error or "Still starting"
+            raise RuntimeError(f"The model didn't start. {reason}\n{describe_machine()}")
 
     def start_server(self) -> None:
         """Chandra's own vLLM settings for an L40S, except a larger --max-model-len:
         theirs (18,000) can't hold a page at the size limit plus 12,384 output tokens."""
-        self.log = open("/tmp/vllm.log", "wb")
+        self.log = VLLM_LOG.open("wb")
         command = ["vllm", "serve", self.weights]
         command += ["--served-model-name", settings.VLLM_MODEL_NAME]
         command += ["--host", "127.0.0.1", "--port", "8000"]
@@ -284,7 +334,7 @@ class Runner(BaseRunner):
         pixels = {"min_pixels": 3136, "max_pixels": 6291456}
         command += ["--mm-processor-kwargs", json.dumps(pixels)]
         self.server = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + SETUP_TIMEOUT_S
+        deadline = time.monotonic() + STARTUP_TIMEOUT_S
         while True:
             try:
                 urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5).close()
@@ -294,12 +344,11 @@ class Runner(BaseRunner):
             stopped = not self.server_running()
             if stopped or time.monotonic() > deadline:
                 self.server.kill()
-                tail = FilePath("/tmp/vllm.log").read_text(errors="replace")[-4000:]
-                raise RuntimeError(f"vLLM {'stopped' if stopped else 'timed out'}:\n{tail}")
+                raise RuntimeError(f"vLLM {'stopped' if stopped else 'timed out'}")
             time.sleep(1)
 
     def server_running(self) -> bool:
-        return self.server.poll() is None
+        return self.server is not None and self.server.poll() is None
 
     def convert_page(
         self, document: Document, page: Page, max_retries: int, headers: bool, deadline: float
@@ -357,8 +406,8 @@ class Runner(BaseRunner):
         for document in documents:
             if document.error:
                 print(f"{document.name}: {document.error}")
-        if jobs and not self.server_running():
-            self.start_server()
+        if jobs:
+            self.require_server()
 
         deadline = started + RUN_BUDGET_S
         pool = ThreadPoolExecutor(CONCURRENT_PAGES)
