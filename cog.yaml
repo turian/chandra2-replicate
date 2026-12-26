@@ -1,5 +1,5 @@
 ---
-image: r8.im/turian/chandra-batch
+image: r8.im/turian/chandra2-batch
 
 build:
     gpu: true

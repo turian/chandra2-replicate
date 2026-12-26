@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["chandra-ocr==0.3.0", "pypdfium2==5.15.2", "requests==2.32.5"]
 # ///
-"""Convert PDFs to Markdown with the chandra-batch model on Replicate.
+"""Convert PDFs to Markdown with the private chandra2-batch model on Replicate.
 
     chandra_batch.py *.pdf --out markdown/
 
@@ -27,7 +27,7 @@ import requests
 from chandra.input import parse_range_str
 
 API = "https://api.replicate.com/v1"
-MODEL = "turian/chandra-batch"
+MODEL = "turian/chandra2-batch"
 MAX_PAGES = 300  # per call; the model's own limit
 MAX_BYTES = 100_000_000  # Replicate's upload limit
 USD_PER_SECOND = 0.000975  # L40S
@@ -300,7 +300,7 @@ def main(argv: list[str]) -> int:
 
     if report.seconds:
         cost = report.seconds * USD_PER_SECOND
-        print(f"GPU time {report.seconds:.0f} s, about ${cost:.2f}")
+        print(f"GPU time {report.seconds:.0f} s, about ${cost:.2f}, plus startup and idle time")
     if report.warnings:
         print("\nPages to check:\n  " + "\n  ".join(report.warnings))
     if report.failures:
