@@ -7,10 +7,18 @@ from fpdf import FPDF
 
 import predict
 
-SENTENCE = "Reconstruction preserves magnitude while perturbing phase between neighbouring bands. "
+# No repetition, or the check for looping output would (rightly) flag it.
+TEXT = (
+    "Audio source separation recovers individual instruments from one mixture. Most systems "
+    "estimate magnitude spectrograms first, then borrow phase directly, which leaves audible "
+    "interference. Iterative algorithms refine that guess by alternating projections onto "
+    "consistent transforms. We compare three constraints across speech recordings, measuring "
+    "distortion after every iteration. Results favour combining them, although gains shrink "
+    "when noise dominates and masks become unreliable."
+)
 
 
-def make_pdf(path, pages, password=None, text=SENTENCE * 6):
+def make_pdf(path, pages, password=None, text=TEXT):
     """Page n is 200 + n mm wide, so a fake model can tell pages apart by image width."""
     pdf = FPDF()
     pdf.set_font("Helvetica", size=11)
@@ -43,7 +51,7 @@ class Model:
         if answer == "error":
             return [GenerationResult(raw="", token_count=0, error=True)]
         if answer is None:
-            answer = html(f"Page {number}. {SENTENCE * 6}")
+            answer = html(f"Page {number}. {TEXT}")
         return [GenerationResult(raw=answer, token_count=100)]
 
 
@@ -162,7 +170,7 @@ def test_too_many_pages(convert, tmp_path, monkeypatch):
 
 
 def test_page_warnings(convert, tmp_path):
-    half = html(f"Page 2. {'Entirely different content appears instead. ' * 8}")
+    half = html(f"Page 2. {' '.join(TEXT.split()[:20])}")
     _, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 3)], {2: [half], 3: [html("Hi")]})
     first, second, third = (p["warnings"] for p in documents["a.pdf"]["pages"])
     assert first == []
