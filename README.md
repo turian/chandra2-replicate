@@ -47,12 +47,12 @@ A page gets a warning when it:
 
 ## Speed and cost
 
-Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. A single paper takes about a minute. The first call after a quiet period also waits a few minutes for the model to start.
+Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start.
 
 ## Limitations
 
 - **Check the equations you rely on.** Chandra can drop magnitude bars or conjugate stars, and can silently "correct" what is printed. The warnings don't catch these mistakes.
-- **Two runs can differ.** The same page occasionally comes out with a different error.
+- **Two runs can differ.** The same page occasionally comes out with a different error, so far only in the first call on a freshly started model.
 - Figures are left out.
 - Built-in text in a scan is itself OCR, so a missing-text warning there may be the scan's fault.
 

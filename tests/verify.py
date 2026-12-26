@@ -34,8 +34,9 @@ PAPERS = json.loads((ROOT / "tests" / "papers.json").read_text())
 # Magron 8 and 9 (eqs. 9 and 10) are real errors: lost magnitude bars. The other four are
 # differences in layout, or equations the paper prints another way.
 KNOWN_MISMATCHES = {"padp2026": set(), "magron2023": {8, 9, 18, 20, 21, 22}}
-# Right on most runs, wrong on some: magron 19 (eq. 21) gained magnitude bars in 2 of 11 runs
-# on an L40S on 2026-12-26, with identical settings. Reported, but not a failure.
+# Right on most runs, wrong on some: magron 19 (eq. 21) gained magnitude bars in 2 of 7 runs at
+# these settings on an L40S on 2026-12-26. Both were the first call on a fresh server.
+# Reported, but not a failure.
 UNSTABLE = {"padp2026": set(), "magron2023": {19}}
 # Pages that are mostly figures, which are left out. They may warn about missing or little text.
 FIGURE_PAGES = {
