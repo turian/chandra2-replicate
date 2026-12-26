@@ -24,12 +24,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require the Replicate token
+      - name: Require the Replicate token and a private model
         if: env.PUSH == 'true'
         env:
           TOKEN: ${{ secrets.REPLICATE_API_TOKEN }}
         run: |
           test -n "$TOKEN" || { echo "::error::Set the repo secret REPLICATE_API_TOKEN"; exit 1; }
+          MODEL=$(sed -n 's#^image: r8.im/##p' cog.yaml)
+          curl -fsS -H "Authorization: Bearer $TOKEN" "https://api.replicate.com/v1/models/$MODEL" |
+            jq -e '.visibility == "private"' ||
+            { echo "::error::$MODEL is not a private model, so not pushing"; exit 1; }
       - name: Free disk space
         run: |
           printf '%s\n' /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache |

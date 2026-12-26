@@ -1,12 +1,10 @@
 # chandra2-replicate
 
-[![Replicate](https://img.shields.io/badge/Replicate-chandra--batch-blue?logo=Replicate&style=flat-square)](https://replicate.com/turian/chandra-batch)
-
 <img src="chandra_batch.webp" width="480" alt="A scanned page with marked regions becoming a clean page, equation intact">
 
 Convert many PDFs in one call. You get one Markdown file per PDF, with equations as LaTeX, plus a report of the pages to check. It runs [Chandra 2](https://huggingface.co/datalab-to/chandra-ocr-2), an OCR model by [Datalab](https://www.datalab.to/), and is made for scientific papers, including scans.
 
-This is an independent project, not affiliated with or endorsed by Datalab.
+This is an independent project, not affiliated with or endorsed by Datalab. The Replicate model, `turian/chandra2-batch`, is private. To run your own copy, change `image` in `cog.yaml` and `MODEL` in `chandra_batch.py`.
 
 ## Use it from the command line
 
@@ -47,7 +45,7 @@ A page gets a warning when it:
 
 ## Speed and cost
 
-Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start.
+Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
 
 ## Limitations
 
@@ -64,7 +62,7 @@ Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s
 
 The code here is under [Apache 2.0](LICENSE).
 
-**The model has its own license, and using this endpoint means accepting it:** Datalab's modified [OpenRAIL-M license](MODEL_LICENSE), including the use restrictions in its Attachment A. In short:
+**The model has its own license, and using it means accepting it:** Datalab's modified [OpenRAIL-M license](MODEL_LICENSE), including the use restrictions in its Attachment A. In short:
 
 - Personal use and research are allowed.
 - Other uses are not, if you or your employer had over $2 million in revenue in the past year or have raised over $2 million.
