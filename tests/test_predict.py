@@ -1,5 +1,7 @@
 import json
+import sys
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 from chandra.model.schema import GenerationResult
@@ -62,6 +64,7 @@ def convert(monkeypatch):
         monkeypatch.setattr(predict, "generate_vllm", model)
         monkeypatch.setattr(predict.time, "sleep", lambda s: None)
         monkeypatch.setattr(predict.Runner, "server_running", lambda self: True)
+        monkeypatch.setattr(predict.Runner, "require_server", lambda self: None)
         monkeypatch.setattr(predict, "version", lambda package: "test")
         inputs = {
             "page_ranges": "",
@@ -78,6 +81,29 @@ def convert(monkeypatch):
         return texts, {d["name"]: d for d in documents}, model
 
     return run
+
+
+def test_startup_failure_reaches_the_caller_and_is_retried(monkeypatch, tmp_path):
+    attempts = []
+
+    def download(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise OSError(f"no weights {len(attempts)}")
+        return "weights"
+
+    hub = SimpleNamespace(snapshot_download=download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(predict, "VLLM_LOG", tmp_path / "vllm.log")
+    monkeypatch.setattr(predict.Runner, "start_server", lambda self: None)
+    monkeypatch.setattr(predict.Runner, "server_running", lambda self: True)
+    runner = predict.Runner()
+    runner.setup()  # must not raise, or Replicate disables the version and hides why
+    with pytest.raises(RuntimeError, match="no weights 2(.|\n)*vLLM log"):
+        runner.require_server()
+    runner.require_server()
+    runner.require_server()
+    assert len(attempts) == 3
 
 
 def test_pages_stay_in_order_across_pdfs(convert, tmp_path):

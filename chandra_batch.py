@@ -32,6 +32,7 @@ MAX_PAGES = 300  # per call; the model's own limit
 MAX_BYTES = 100_000_000  # Replicate's upload limit
 USD_PER_SECOND = 0.000975  # L40S
 POLL_S = 3
+START_LIMIT_S = 25 * 60  # a call that waits longer than this to start never will
 
 
 @dataclass
@@ -138,9 +139,12 @@ class Replicate:
         body = {"version": version, "input": inputs}
         prediction = self.call("POST", f"{API}/predictions", json=body).json()
         url = f"{API}/predictions/{prediction['id']}"
+        give_up = time.monotonic() + START_LIMIT_S
         try:
             while prediction["status"] in ("starting", "processing"):
                 show(prediction)
+                if prediction["status"] == "starting" and time.monotonic() > give_up:
+                    raise RuntimeError(f"Not started after {START_LIMIT_S // 60} minutes: {url}")
                 time.sleep(POLL_S)
                 prediction = self.call("GET", url, tries=6).json()
         except BaseException:
