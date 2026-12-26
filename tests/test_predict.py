@@ -1,5 +1,7 @@
 import json
+import sys
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 from chandra.model.schema import GenerationResult
@@ -82,8 +84,6 @@ def convert(monkeypatch):
 
 
 def test_startup_failure_reaches_the_caller_and_is_retried(monkeypatch, tmp_path):
-    import huggingface_hub
-
     attempts = []
 
     def download(*args, **kwargs):
@@ -92,7 +92,8 @@ def test_startup_failure_reaches_the_caller_and_is_retried(monkeypatch, tmp_path
             raise OSError(f"no weights {len(attempts)}")
         return "weights"
 
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    hub = SimpleNamespace(snapshot_download=download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.setattr(predict, "VLLM_LOG", tmp_path / "vllm.log")
     monkeypatch.setattr(predict.Runner, "start_server", lambda self: None)
     monkeypatch.setattr(predict.Runner, "server_running", lambda self: True)
