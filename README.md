@@ -1,6 +1,6 @@
 # chandra2-replicate
 
-<img src="chandra_batch.webp" width="480" alt="A scanned page with marked regions becoming a clean page, equation intact">
+<img src="chandra_batch.webp" width="480" alt="A stack of scanned pages with marked regions becoming one clean Markdown page, equation intact">
 
 Convert many PDFs in one call. You get one Markdown file per PDF, with equations as LaTeX, plus a report of the pages to check. It runs [Chandra 2](https://huggingface.co/datalab-to/chandra-ocr-2), an OCR model by [Datalab](https://www.datalab.to/), and is made for scientific papers, including scans.
 
