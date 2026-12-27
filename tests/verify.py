@@ -42,6 +42,7 @@ UNSTABLE = {"padp2026": set(), "magron2023": {19}}
 FIGURE_PAGES = {
     ("feiten1997.pdf", 1),
     ("feiten1997.pdf", 12),
+    ("feiten1997.pdf", 17),
     ("laitinen2013.pdf", 14),
     ("laitinen2013.pdf", 15),
     ("moore1989.pdf", 12),
