@@ -11,6 +11,7 @@ Needs REPLICATE_API_TOKEN in the environment. Exits 1 if anything failed.
 """
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -122,6 +123,8 @@ class Replicate:
             return self.call("POST", f"{API}/files", files=files).json()
 
     def download(self, url: str) -> bytes:
+        if url.startswith("data:"):  # Replicate puts these outputs in the reply itself
+            return base64.b64decode(url.partition(",")[2])
         if urlparse(url).hostname == "api.replicate.com":
             return self.call("GET", url, tries=4).content
         for attempt in range(1, 6):  # another host: never send it the token

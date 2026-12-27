@@ -171,3 +171,8 @@ def test_gives_up_and_cancels_when_a_call_never_starts(monkeypatch):
     with pytest.raises(RuntimeError, match="Not started"):
         client.Replicate("token").predict("v1", {}, lambda prediction: None)
     assert calls == [("POST", "predictions"), ("POST", "cancel")]
+
+
+def test_downloads_read_files_sent_inside_the_reply():
+    api = client.Replicate("token")
+    assert api.download("data:application/zip;base64,UEsFBg==") == b"PK\x05\x06"
