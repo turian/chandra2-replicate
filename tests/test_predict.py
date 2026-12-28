@@ -197,10 +197,12 @@ def test_a_finished_table_with_identical_rows_is_kept_whole(convert, tmp_path):
     table = f'<div data-bbox="0 0 9 9" data-label="Table"><table>{row * 12}</table></div>'
     texts, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [table]}, max_retries=1)
     assert texts["a.md"].count("none") == 12
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
     assert "repeated itself" not in texts["a.md"]
 
 
 def test_a_loop_is_cut_wherever_it_stops():
+    assert predict.cut_loop("." * 17) == "."  # short enough to leave nothing 50 from the end
     row = "<tr><td>Zero order</td>" + "<td></td>" * 8 + "</tr>"
     for stop in range(len(row)):
         cut = predict.cut_loop("Table 1. " + row * 200 + row[:stop])
@@ -255,10 +257,10 @@ def test_token_limit_warning(monkeypatch):
 def test_an_answer_cut_off_at_the_token_limit_is_retried(monkeypatch):
     """A figure's description once used up the tokens, and the page's text was lost."""
     limit = predict.settings.MAX_OUTPUT_TOKENS
-    answers = [GenerationResult(raw="a long figure", token_count=limit)] * 5
+    answers = [GenerationResult(raw=f"long figure {n}", token_count=limit) for n in range(5)]
     monkeypatch.setattr(predict, "generate_vllm", lambda *a, **k: [answers.pop(0)])
     page = predict.Page(number=1)
-    predict.generate(None, 6, lambda: True, page)
+    assert predict.generate(None, 6, lambda: True, page) == "long figure 0"
     assert (page.retries, len(answers)) == (2, 2)
     assert "token limit" in page.warnings[0]
 

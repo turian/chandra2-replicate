@@ -193,7 +193,7 @@ def cut_loop(raw: str) -> str:
     for text in (raw, raw[:-50]):
         for size in range(1, LONGEST_LOOP + 1):
             passage, end = text[-size:], len(text)
-            if not text.endswith(passage * 5):
+            if not passage or not text.endswith(passage * 5):
                 continue
             while text.endswith(passage, 0, end):
                 end -= size
