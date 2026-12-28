@@ -54,7 +54,8 @@ class Model:
             return [GenerationResult(raw="", token_count=0, error=True)]
         if answer is None:
             answer = html(f"Page {number}. {TEXT}")
-        return [GenerationResult(raw=answer, token_count=100)]
+        tokens = 100 if "</div>" in answer else predict.settings.MAX_OUTPUT_TOKENS
+        return [GenerationResult(raw=answer, token_count=tokens)]
 
 
 @pytest.fixture
@@ -186,9 +187,24 @@ def test_a_long_passage_that_repeats_is_retried_then_cut(convert, tmp_path):
     texts, documents, _ = convert([tmp_path / "a.pdf"], {1: [loop]}, max_retries=1)
     assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
     first, second = texts["a.md"].split("<!-- PDF page 2 -->")
-    assert first.count("summing junction") <= 2
+    assert 1 <= first.count("summing junction") <= 2
     assert "Diagram." in first and "[OCR repeated itself here: the rest of page 1" in first
     assert "Page 2." in second and "repeated itself" not in second
+
+
+def test_a_finished_table_with_identical_rows_is_kept_whole(convert, tmp_path):
+    row = "<tr><td>none</td><td>0</td><td>0</td></tr>"
+    table = f'<div data-bbox="0 0 9 9" data-label="Table"><table>{row * 12}</table></div>'
+    texts, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [table]}, max_retries=1)
+    assert texts["a.md"].count("none") == 12
+    assert "repeated itself" not in texts["a.md"]
+
+
+def test_a_loop_is_cut_wherever_it_stops():
+    row = "<tr><td>Zero order</td>" + "<td></td>" * 8 + "</tr>"
+    for stop in range(len(row)):
+        cut = predict.cut_loop("Table 1. " + row * 200 + row[:stop])
+        assert cut.startswith("Table 1. ") and len(cut) <= 9 + 3 * len(row), stop
 
 
 def test_broken_and_encrypted_pdfs_dont_stop_the_batch(convert, tmp_path):
@@ -245,6 +261,11 @@ def test_an_answer_cut_off_at_the_token_limit_is_retried(monkeypatch):
     predict.generate(None, 6, lambda: True, page)
     assert (page.retries, len(answers)) == (2, 2)
     assert "token limit" in page.warnings[0]
+
+    looped = GenerationResult(raw="The first " + "again and " * 60, token_count=limit)
+    answers[:] = [GenerationResult(raw="first answer", token_count=limit)] + [looped] * 9
+    page = predict.Page(number=1)
+    assert predict.generate(None, 6, lambda: True, page) == "first answer"
 
     answers[:] = [answers[0], GenerationResult(raw="the text", token_count=9)]
     page = predict.Page(number=1)

@@ -3,7 +3,7 @@
 Chandra 2 (Datalab's OCR model) as a private Replicate model, `turian/chandra2-batch`: many PDFs in, one Markdown file per PDF out.
 
 - `predict.py` is the model. `chandra_batch.py` is the command-line client. They share no code, so each works on its own; `tests/test_client.py` holds their page limits equal.
-- **DO: Keep results identical to Chandra's own CLI.** Take prompts, image sizes, the repetition test and Markdown conversion from the `chandra-ocr` package. Two exceptions, both for diagrams that Chandra describes until it runs out of tokens: the repetition test runs with a wider window, and an answer cut off at the token limit is retried twice. The retry loop in `generate()` copies the schedule inside `generate_vllm`, only to record the number of retries: recheck it when upgrading `chandra-ocr`.
+- **DO: Keep results identical to Chandra's own CLI.** Take prompts, image sizes, the repetition test and Markdown conversion from the `chandra-ocr` package. The retry loop in `generate()` copies the schedule inside `generate_vllm`, only to record the number of retries: recheck it when upgrading `chandra-ocr`.
 - **DO: Change the model revision, `chandra-ocr` and vLLM one at a time,** and run `make verify` after each. vLLM 0.17.0 is the version Chandra is tested with.
 - **DO: Hold `PDFIUM_LOCK` around every pdfium call.** pdfium is not thread-safe.
 - **DO: Keep one bad page or PDF from stopping a batch,** and keep it visible: a marker in the Markdown, an error in the manifest and exit code 1 from the client.

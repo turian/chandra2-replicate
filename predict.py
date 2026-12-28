@@ -184,7 +184,12 @@ def repeats(raw: str) -> bool:
 
 
 def cut_loop(raw: str) -> str:
-    """Keep one copy of the passage that a looping answer repeats at its end."""
+    """Keep one copy of the passage that a cut-off answer repeats at its end.
+
+    The end can also hold a shorter repeat, such as empty cells inside a repeated row, so
+    try every length and keep the shortest result.
+    """
+    shortest = raw
     for text in (raw, raw[:-50]):
         for size in range(1, LONGEST_LOOP + 1):
             passage, end = text[-size:], len(text)
@@ -192,8 +197,8 @@ def cut_loop(raw: str) -> str:
                 continue
             while text.endswith(passage, 0, end):
                 end -= size
-            return text[: end + size]
-    return raw
+            shortest = min(shortest, text[: end + size], key=len)
+    return shortest
 
 
 def generate(image, max_retries: int, may_retry, page: Page) -> str:
@@ -202,7 +207,7 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
     generate_vllm has this loop inside, but doesn't say how often it retried, and accepts
     an answer that was cut off at the token limit.
     """
-    raw, attempt = None, 0
+    raw, attempt, cut_off = None, 0, None
     while True:
         temperature = min(0.2 * attempt, 0.8)
         result = generate_vllm(
@@ -215,6 +220,8 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
             raw, page.tokens = result.raw, result.token_count
         looping = not result.error and repeats(result.raw)
         too_long = not result.error and result.token_count >= settings.MAX_OUTPUT_TOKENS
+        if too_long and not looping and cut_off is None:
+            cut_off = result.raw, result.token_count
         tries = max_retries if result.error or looping else min(max_retries, TOKEN_LIMIT_RETRIES)
         if not (result.error or looping or too_long) or attempt >= tries or not may_retry():
             break
@@ -224,12 +231,16 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
     page.retries = attempt
     if raw is None:
         raise RuntimeError("vLLM returned an error on every try")
+    if page.tokens >= settings.MAX_OUTPUT_TOKENS and cut_off:
+        raw, page.tokens = cut_off  # the first is the least random, and better than a loop
     if page.tokens >= settings.MAX_OUTPUT_TOKENS:
         page.warnings.append("hit the token limit, so the end of the page may be missing")
     if repeats(raw):
         page.warnings.append("kept repeating itself")
-        page.looped = True
-        raw = cut_loop(raw)
+        # An answer that ended by itself may be a table whose rows really are the same.
+        if page.tokens >= settings.MAX_OUTPUT_TOKENS:
+            page.looped = True
+            raw = cut_loop(raw)
     return raw
 
 
@@ -434,7 +445,10 @@ class Runner(BaseRunner):
             description="Start each file with a note that it was made by OCR", default=True
         ),
         max_retries: int = Input(
-            description="Retries for a page that loops or fails", default=6, ge=0, le=10
+            description="Retries for a page that loops or fails (2 at most if it is only cut off)",
+            default=6,
+            ge=0,
+            le=10,
         ),
         filenames: str = Input(
             description="The PDFs' original names, as a JSON list in the same order. "
