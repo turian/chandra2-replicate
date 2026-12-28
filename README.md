@@ -45,7 +45,15 @@ A page gets a warning when it:
 
 ## Speed and cost
 
-Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
+Measured on an L40S, the GPU this runs on:
+
+| Job | Pages | GPU time | Cost | Per page |
+|---|---:|---:|---:|---:|
+| 11 papers | 115 | 4 min 42 s | $0.27 | 0.24 cents |
+| 13 papers, many of them scans | 251 | 10 min 23 s | $0.61 | 0.24 cents |
+| One 910-page book, split into 4 calls by the client | 910 | 27 min 53 s | $1.63 | 0.18 cents |
+
+The calls run one after another: the book took 36 minutes, including startup. A single page that Chandra gets stuck on can add several minutes to its call. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
 
 ## Limitations
 

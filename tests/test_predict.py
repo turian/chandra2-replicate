@@ -236,6 +236,22 @@ def test_token_limit_warning(monkeypatch):
     assert "token limit" in page.warnings[0]
 
 
+def test_an_answer_cut_off_at_the_token_limit_is_retried(monkeypatch):
+    """A figure's description once used up the tokens, and the page's text was lost."""
+    limit = predict.settings.MAX_OUTPUT_TOKENS
+    answers = [GenerationResult(raw="a long figure", token_count=limit)] * 5
+    monkeypatch.setattr(predict, "generate_vllm", lambda *a, **k: [answers.pop(0)])
+    page = predict.Page(number=1)
+    predict.generate(None, 6, lambda: True, page)
+    assert (page.retries, len(answers)) == (2, 2)
+    assert "token limit" in page.warnings[0]
+
+    answers[:] = [answers[0], GenerationResult(raw="the text", token_count=9)]
+    page = predict.Page(number=1)
+    assert predict.generate(None, 6, lambda: True, page) == "the text"
+    assert (page.retries, page.warnings) == (1, [])
+
+
 def test_out_of_time_pages_fail_without_calling_the_model(convert, tmp_path, monkeypatch):
     monkeypatch.setattr(predict, "RUN_BUDGET_S", -1)
     with pytest.raises(RuntimeError, match="Out of time"):

@@ -52,6 +52,10 @@ RUN_BUDGET_S = 22 * 60
 LONGEST_LOOP = 2000
 LOOP_MARK = "**[OCR repeated itself here: the rest of page {} may be missing]**"
 
+# A page can also use up its tokens without repeating itself exactly, by describing a
+# diagram at length, and then its text is lost. Each try takes about 3 minutes, so stop early.
+TOKEN_LIMIT_RETRIES = 2
+
 MIN_TEXT_FOUND = 0.70
 MIN_WORDS_TO_COMPARE = 30
 FAR_LESS_TEXT = 0.25
@@ -195,7 +199,8 @@ def cut_loop(raw: str) -> str:
 def generate(image, max_retries: int, may_retry, page: Page) -> str:
     """OCR one image with chandra's own retry schedule, recording what happened.
 
-    generate_vllm has this loop inside, but doesn't say how often it retried.
+    generate_vllm has this loop inside, but doesn't say how often it retried, and accepts
+    an answer that was cut off at the token limit.
     """
     raw, attempt = None, 0
     while True:
@@ -209,7 +214,9 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
         if not result.error:
             raw, page.tokens = result.raw, result.token_count
         looping = not result.error and repeats(result.raw)
-        if not (result.error or looping) or attempt >= max_retries or not may_retry():
+        too_long = not result.error and result.token_count >= settings.MAX_OUTPUT_TOKENS
+        tries = max_retries if result.error or looping else min(max_retries, TOKEN_LIMIT_RETRIES)
+        if not (result.error or looping or too_long) or attempt >= tries or not may_retry():
             break
         attempt += 1
         if result.error:
