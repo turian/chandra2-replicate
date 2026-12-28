@@ -47,6 +47,15 @@ VLLM = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 # after this, which leaves room for the slowest page (12,384 tokens) to finish.
 RUN_BUDGET_S = 22 * 60
 
+# Chandra looks for repeated passages of up to 250 characters. A described diagram has
+# looped over 320, so look for longer ones too.
+LONGEST_LOOP = 2000
+LOOP_MARK = "**[OCR repeated itself here: the rest of page {} may be missing]**"
+
+# A page can also use up its tokens without repeating itself exactly, by describing a
+# diagram at length, and then its text is lost. Each try takes about 3 minutes, so stop early.
+TOKEN_LIMIT_RETRIES = 2
+
 MIN_TEXT_FOUND = 0.70
 MIN_WORDS_TO_COMPARE = 30
 FAR_LESS_TEXT = 0.25
@@ -78,6 +87,7 @@ class Page:
     error: str | None = None
     markdown: str = ""
     words: int = 0
+    looped: bool = False
 
 
 @dataclass
@@ -166,16 +176,38 @@ def ink(image) -> float:
 
 
 def repeats(raw: str) -> bool:
-    """The repetition test inside chandra's generate_vllm."""
-    return detect_repeat_token(raw) or (len(raw) > 50 and detect_repeat_token(raw, cut_from_end=50))
+    """The repetition test inside chandra's generate_vllm, but for longer passages too."""
+    window = 2 * LONGEST_LOOP
+    return detect_repeat_token(raw, window_size=window) or (
+        len(raw) > 50 and detect_repeat_token(raw, window_size=window, cut_from_end=50)
+    )
+
+
+def cut_loop(raw: str) -> str:
+    """Keep one copy of the passage that a cut-off answer repeats at its end.
+
+    The end can also hold a shorter repeat, such as empty cells inside a repeated row, so
+    try every length and keep the shortest result.
+    """
+    shortest = raw
+    for text in (raw, raw[:-50]):
+        for size in range(1, LONGEST_LOOP + 1):
+            passage, end = text[-size:], len(text)
+            if not passage or not text.endswith(passage * 5):
+                continue
+            while text.endswith(passage, 0, end):
+                end -= size
+            shortest = min(shortest, text[: end + size], key=len)
+    return shortest
 
 
 def generate(image, max_retries: int, may_retry, page: Page) -> str:
     """OCR one image with chandra's own retry schedule, recording what happened.
 
-    generate_vllm has this loop inside, but doesn't say how often it retried.
+    generate_vllm has this loop inside, but doesn't say how often it retried, and accepts
+    an answer that was cut off at the token limit.
     """
-    raw, attempt = None, 0
+    raw, attempt, cut_off = None, 0, None
     while True:
         temperature = min(0.2 * attempt, 0.8)
         result = generate_vllm(
@@ -187,7 +219,11 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
         if not result.error:
             raw, page.tokens = result.raw, result.token_count
         looping = not result.error and repeats(result.raw)
-        if not (result.error or looping) or attempt >= max_retries or not may_retry():
+        too_long = not result.error and result.token_count >= settings.MAX_OUTPUT_TOKENS
+        if too_long and not looping and cut_off is None:
+            cut_off = result.raw, result.token_count
+        tries = max_retries if result.error or looping else min(max_retries, TOKEN_LIMIT_RETRIES)
+        if not (result.error or looping or too_long) or attempt >= tries or not may_retry():
             break
         attempt += 1
         if result.error:
@@ -195,10 +231,16 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
     page.retries = attempt
     if raw is None:
         raise RuntimeError("vLLM returned an error on every try")
+    if page.tokens >= settings.MAX_OUTPUT_TOKENS and cut_off:
+        raw, page.tokens = cut_off  # the first is the least random, and better than a loop
     if page.tokens >= settings.MAX_OUTPUT_TOKENS:
         page.warnings.append("hit the token limit, so the end of the page may be missing")
     if repeats(raw):
         page.warnings.append("kept repeating itself")
+        # An answer that ended by itself may be a table whose rows really are the same.
+        if page.tokens >= settings.MAX_OUTPUT_TOKENS:
+            page.looped = True
+            raw = cut_loop(raw)
     return raw
 
 
@@ -266,7 +308,7 @@ def build_manifest(documents: list[Document], seconds: float) -> dict:
                 "output": None if d.error else f"{FilePath(d.name).stem}.md",
                 "error": d.error,
                 "pages": [
-                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words")}
+                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words", "looped")}
                     for p in d.pages
                 ],
             }
@@ -380,6 +422,8 @@ class Runner(BaseRunner):
             raw = generate(image, max_retries, may_continue, page)
             page.markdown = to_markdown(raw, headers)
             check_text(page, raw, built_in, ink(image))
+            if page.looped:
+                page.markdown = f"{page.markdown}\n\n{LOOP_MARK.format(page.number)}".strip()
             page.status = "ok"
         except Exception as e:  # one bad page must not stop the batch
             page.status, page.error = "failed", f"{type(e).__name__}: {e}"
@@ -401,7 +445,10 @@ class Runner(BaseRunner):
             description="Start each file with a note that it was made by OCR", default=True
         ),
         max_retries: int = Input(
-            description="Retries for a page that loops or fails", default=6, ge=0, le=10
+            description="Retries for a page that loops or fails (2 at most if it is only cut off)",
+            default=6,
+            ge=0,
+            le=10,
         ),
         filenames: str = Input(
             description="The PDFs' original names, as a JSON list in the same order. "

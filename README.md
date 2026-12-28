@@ -27,7 +27,7 @@ It skips PDFs that already have a `.md` (`--force` redoes them), splits big jobs
 | `page_markers` | yes | Add `<!-- PDF page N -->` |
 | `include_headers_footers` | no | Keep running headers and footers |
 | `ocr_warning` | yes | Start each file with a note that it was made by OCR |
-| `max_retries` | 6 | Retries for a page that loops or fails |
+| `max_retries` | 6 | Retries for a page that loops or fails (2 at most if it is only cut off) |
 | `filenames` | upload names | The original names, as a JSON list, because uploads can lose them |
 
 ## Outputs
@@ -39,13 +39,21 @@ One bad PDF or page doesn't stop the batch. A failed page is marked `[OCR FAILED
 
 A page gets a warning when it:
 
-- hit the token limit or kept repeating itself;
+- hit the token limit or kept repeating itself (if it did both, one copy of the repeated passage is kept, with a mark);
 - contains less than 70% of the words in the PDF's built-in text (often because they are inside a figure);
 - is blank, or has far less text than the rest of the document.
 
 ## Speed and cost
 
-Measured on an L40S, the GPU this runs on: 11 papers (115 pages) took 4 min 42 s, about $0.27 or a quarter of a cent per page. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
+Measured on an L40S, the GPU this runs on:
+
+| Job | Pages | GPU time | Cost | Per page |
+|---|---:|---:|---:|---:|
+| 11 papers | 115 | 4 min 42 s | $0.27 | 0.24 cents |
+| 13 papers, many of them scans | 251 | 10 min 23 s | $0.61 | 0.24 cents |
+| One 910-page book, split into 4 calls by the client | 910 | 27 min 53 s | $1.63 | 0.18 cents |
+
+The calls run one after another: the book took 36 minutes, including startup. A single page that Chandra gets stuck on takes about 3 minutes per try, so it can hold up its call for many minutes. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
 
 ## Limitations
 

@@ -54,7 +54,8 @@ class Model:
             return [GenerationResult(raw="", token_count=0, error=True)]
         if answer is None:
             answer = html(f"Page {number}. {TEXT}")
-        return [GenerationResult(raw=answer, token_count=100)]
+        tokens = 100 if "</div>" in answer else predict.settings.MAX_OUTPUT_TOKENS
+        return [GenerationResult(raw=answer, token_count=tokens)]
 
 
 @pytest.fixture
@@ -173,6 +174,41 @@ def test_a_looping_page_is_retried_on_chandras_schedule(convert, tmp_path):
     assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
 
 
+def test_a_long_passage_that_repeats_is_retried_then_cut(convert, tmp_path):
+    """A described diagram once repeated 320 characters 128 times, unnoticed."""
+    passage = "The adder feeds the oscillator, whose output drives the next divider block. " * 4
+    passage += "Its output is fed into the summing junction. "
+    assert len(passage) > 250
+    loop = html("Diagram. " + passage * 30)[: -len("</p></div>") - 7]
+    _, documents, model = convert([make_pdf(tmp_path / "a.pdf", 2)], {1: [loop, None]})
+    page = documents["a.pdf"]["pages"][0]
+    assert (page["retries"], page["warnings"]) == (1, [])
+
+    texts, documents, _ = convert([tmp_path / "a.pdf"], {1: [loop]}, max_retries=1)
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
+    first, second = texts["a.md"].split("<!-- PDF page 2 -->")
+    assert 1 <= first.count("summing junction") <= 2
+    assert "Diagram." in first and "[OCR repeated itself here: the rest of page 1" in first
+    assert "Page 2." in second and "repeated itself" not in second
+
+
+def test_a_finished_table_with_identical_rows_is_kept_whole(convert, tmp_path):
+    row = "<tr><td>none</td><td>0</td><td>0</td></tr>"
+    table = f'<div data-bbox="0 0 9 9" data-label="Table"><table>{row * 12}</table></div>'
+    texts, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [table]}, max_retries=1)
+    assert texts["a.md"].count("none") == 12
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
+    assert "repeated itself" not in texts["a.md"]
+
+
+def test_a_loop_is_cut_wherever_it_stops():
+    assert predict.cut_loop("." * 17) == "."  # short enough to leave nothing 50 from the end
+    row = "<tr><td>Zero order</td>" + "<td></td>" * 8 + "</tr>"
+    for stop in range(len(row)):
+        cut = predict.cut_loop("Table 1. " + row * 200 + row[:stop])
+        assert cut.startswith("Table 1. ") and len(cut) <= 9 + 3 * len(row), stop
+
+
 def test_broken_and_encrypted_pdfs_dont_stop_the_batch(convert, tmp_path):
     broken = tmp_path / "broken.pdf"
     broken.write_bytes(b"%PDF-1.7 not really")
@@ -216,6 +252,27 @@ def test_token_limit_warning(monkeypatch):
     page = predict.Page(number=1)
     predict.generate(None, 0, lambda: True, page)
     assert "token limit" in page.warnings[0]
+
+
+def test_an_answer_cut_off_at_the_token_limit_is_retried(monkeypatch):
+    """A figure's description once used up the tokens, and the page's text was lost."""
+    limit = predict.settings.MAX_OUTPUT_TOKENS
+    answers = [GenerationResult(raw=f"long figure {n}", token_count=limit) for n in range(5)]
+    monkeypatch.setattr(predict, "generate_vllm", lambda *a, **k: [answers.pop(0)])
+    page = predict.Page(number=1)
+    assert predict.generate(None, 6, lambda: True, page) == "long figure 0"
+    assert (page.retries, len(answers)) == (2, 2)
+    assert "token limit" in page.warnings[0]
+
+    looped = GenerationResult(raw="The first " + "again and " * 60, token_count=limit)
+    answers[:] = [GenerationResult(raw="first answer", token_count=limit)] + [looped] * 9
+    page = predict.Page(number=1)
+    assert predict.generate(None, 6, lambda: True, page) == "first answer"
+
+    answers[:] = [answers[0], GenerationResult(raw="the text", token_count=9)]
+    page = predict.Page(number=1)
+    assert predict.generate(None, 6, lambda: True, page) == "the text"
+    assert (page.retries, page.warnings) == (1, [])
 
 
 def test_out_of_time_pages_fail_without_calling_the_model(convert, tmp_path, monkeypatch):
