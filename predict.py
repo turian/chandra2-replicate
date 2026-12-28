@@ -47,6 +47,11 @@ VLLM = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 # after this, which leaves room for the slowest page (12,384 tokens) to finish.
 RUN_BUDGET_S = 22 * 60
 
+# Chandra looks for repeated passages of up to 250 characters. A described diagram has
+# looped over 320, so look for longer ones too.
+LONGEST_LOOP = 2000
+LOOP_MARK = "**[OCR repeated itself here: the rest of page {} may be missing]**"
+
 MIN_TEXT_FOUND = 0.70
 MIN_WORDS_TO_COMPARE = 30
 FAR_LESS_TEXT = 0.25
@@ -78,6 +83,7 @@ class Page:
     error: str | None = None
     markdown: str = ""
     words: int = 0
+    looped: bool = False
 
 
 @dataclass
@@ -166,8 +172,24 @@ def ink(image) -> float:
 
 
 def repeats(raw: str) -> bool:
-    """The repetition test inside chandra's generate_vllm."""
-    return detect_repeat_token(raw) or (len(raw) > 50 and detect_repeat_token(raw, cut_from_end=50))
+    """The repetition test inside chandra's generate_vllm, but for longer passages too."""
+    window = 2 * LONGEST_LOOP
+    return detect_repeat_token(raw, window_size=window) or (
+        len(raw) > 50 and detect_repeat_token(raw, window_size=window, cut_from_end=50)
+    )
+
+
+def cut_loop(raw: str) -> str:
+    """Keep one copy of the passage that a looping answer repeats at its end."""
+    for text in (raw, raw[:-50]):
+        for size in range(1, LONGEST_LOOP + 1):
+            passage, end = text[-size:], len(text)
+            if not text.endswith(passage * 5):
+                continue
+            while text.endswith(passage, 0, end):
+                end -= size
+            return text[: end + size]
+    return raw
 
 
 def generate(image, max_retries: int, may_retry, page: Page) -> str:
@@ -199,6 +221,8 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
         page.warnings.append("hit the token limit, so the end of the page may be missing")
     if repeats(raw):
         page.warnings.append("kept repeating itself")
+        page.looped = True
+        raw = cut_loop(raw)
     return raw
 
 
@@ -266,7 +290,7 @@ def build_manifest(documents: list[Document], seconds: float) -> dict:
                 "output": None if d.error else f"{FilePath(d.name).stem}.md",
                 "error": d.error,
                 "pages": [
-                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words")}
+                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words", "looped")}
                     for p in d.pages
                 ],
             }
@@ -380,6 +404,8 @@ class Runner(BaseRunner):
             raw = generate(image, max_retries, may_continue, page)
             page.markdown = to_markdown(raw, headers)
             check_text(page, raw, built_in, ink(image))
+            if page.looped:
+                page.markdown = f"{page.markdown}\n\n{LOOP_MARK.format(page.number)}".strip()
             page.status = "ok"
         except Exception as e:  # one bad page must not stop the batch
             page.status, page.error = "failed", f"{type(e).__name__}: {e}"

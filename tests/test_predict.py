@@ -173,6 +173,24 @@ def test_a_looping_page_is_retried_on_chandras_schedule(convert, tmp_path):
     assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
 
 
+def test_a_long_passage_that_repeats_is_retried_then_cut(convert, tmp_path):
+    """A described diagram once repeated 320 characters 128 times, unnoticed."""
+    passage = "The adder feeds the oscillator, whose output drives the next divider block. " * 4
+    passage += "Its output is fed into the summing junction. "
+    assert len(passage) > 250
+    loop = html("Diagram. " + passage * 30)[: -len("</p></div>") - 7]
+    _, documents, model = convert([make_pdf(tmp_path / "a.pdf", 2)], {1: [loop, None]})
+    page = documents["a.pdf"]["pages"][0]
+    assert (page["retries"], page["warnings"]) == (1, [])
+
+    texts, documents, _ = convert([tmp_path / "a.pdf"], {1: [loop]}, max_retries=1)
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
+    first, second = texts["a.md"].split("<!-- PDF page 2 -->")
+    assert first.count("summing junction") <= 2
+    assert "Diagram." in first and "[OCR repeated itself here: the rest of page 1" in first
+    assert "Page 2." in second and "repeated itself" not in second
+
+
 def test_broken_and_encrypted_pdfs_dont_stop_the_batch(convert, tmp_path):
     broken = tmp_path / "broken.pdf"
     broken.write_bytes(b"%PDF-1.7 not really")

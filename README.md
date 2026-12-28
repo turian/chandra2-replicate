@@ -39,7 +39,7 @@ One bad PDF or page doesn't stop the batch. A failed page is marked `[OCR FAILED
 
 A page gets a warning when it:
 
-- hit the token limit or kept repeating itself;
+- hit the token limit or kept repeating itself (only one copy of the repeated passage is kept, with a mark);
 - contains less than 70% of the words in the PDF's built-in text (often because they are inside a figure);
 - is blank, or has far less text than the rest of the document.
 
