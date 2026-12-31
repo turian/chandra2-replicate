@@ -45,7 +45,7 @@ class Model:
         self.answers = answers or {}
         self.calls = []
 
-    def __call__(self, batch, max_retries, temperature, top_p):
+    def __call__(self, batch, max_retries, temperature, top_p, may_continue=None):
         number = round(batch[0].image.width / 192 * 25.4) - 200
         self.calls.append((number, temperature, top_p))
         queue = self.answers.get(number)
@@ -298,3 +298,92 @@ def test_a_failed_markdown_conversion_is_a_failed_page(convert, tmp_path):
     texts, documents, _ = convert([make_pdf(tmp_path / "a.pdf", 2)], {1: [nested]}, max_retries=0)
     assert documents["a.pdf"]["pages"][0]["status"] == "failed"
     assert "**[OCR FAILED: page 1]**" in texts["a.md"]
+
+
+def test_runaway_loop_ignores_legitimate_tables_and_catches_long_loops():
+    row = "<tr><td>none</td><td>0</td><td>0</td></tr>"
+    assert not predict.runaway_loop(f"<table>{row * 12}</table>")
+    assert not predict.runaway_loop(f"<table>{row * 30}</table>")
+    assert predict.runaway_loop("Start. " + row * 100)
+    diagram = "The adder feeds the oscillator, whose output drives the next divider block. " * 4
+    assert predict.runaway_loop("Diagram. " + diagram * 12 + "partial")
+
+
+def test_streaming_vllm_aborts_runaway_loops_early_and_closes_stream(monkeypatch):
+    from PIL import Image
+
+    class FakeStream:
+        def __init__(self, chunks):
+            self.chunks = chunks
+            self.emitted = 0
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def __iter__(self):
+            for text in self.chunks:
+                self.emitted += 1
+                delta = SimpleNamespace(content=text)
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None)
+
+    passage = "The adder feeds the oscillator into the next divider block. " * 2
+    stream = FakeStream([passage] * 100)
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: stream))
+
+    monkeypatch.setattr(predict, "vllm_client", lambda: FakeClient())
+    monkeypatch.setattr(predict, "STREAM_ABORT_MIN_TOKENS", 32)
+    monkeypatch.setattr(predict, "STREAM_ABORT_CHECK_EVERY", 16)
+
+    item = predict.BatchInputItem(image=Image.new("RGB", (64, 64), "white"))
+    result = predict.generate_vllm([item])[0]
+    assert not result.error and stream.closed
+    assert stream.emitted < 100 and result.token_count == stream.emitted
+    assert predict.runaway_loop(result.raw)
+
+    # Stopping mid-stream returns an error instead of hanging.
+    stop_stream = FakeStream(["ok"] * 10)
+    monkeypatch.setattr(
+        predict,
+        "vllm_client",
+        lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: stop_stream))
+        ),
+    )
+    stopped = predict.generate_vllm([item], may_continue=lambda: stop_stream.emitted < 3)[0]
+    assert stopped.error and stop_stream.closed and stop_stream.emitted == 3
+
+
+def test_early_aborted_runaway_loop_is_retried_then_cut_without_hitting_token_limit(
+    convert, tmp_path
+):
+    passage = "The adder feeds the oscillator, whose output drives the next divider block. " * 4
+    loop = html("Diagram. " + passage * 15)  # valid </div> tag => token_count=100 < limit
+    texts, documents, model = convert([make_pdf(tmp_path / "a.pdf", 1)], {1: [loop]}, max_retries=1)
+    assert len(model.calls) == 2
+    assert "kept repeating itself" in documents["a.pdf"]["pages"][0]["warnings"]
+    assert "[OCR repeated itself here: the rest of page 1" in texts["a.md"]
+
+
+def test_heaviest_pages_start_first_while_output_stays_in_order(convert, tmp_path, monkeypatch):
+    pdf_path = tmp_path / "mixed.pdf"
+    pdf = FPDF()
+    pdf.set_font("Helvetica", size=11)
+    for n, count in ((1, 1), (2, 1), (3, 12)):
+        pdf.add_page(format=(200 + n, 280))
+        pdf.multi_cell(0, 6, f"Page {n}. " + ("word " * count * 20))
+    pdf.output(str(pdf_path))
+
+    monkeypatch.setattr(predict, "CONCURRENT_PAGES", 1)
+    texts, documents, model = convert([pdf_path])
+    # Page 3 has the most text so it runs first, yet output stays 1, 2, 3.
+    assert [c[0] for c in model.calls] == [3, 1, 2]
+    assert [p["number"] for p in documents["mixed.pdf"]["pages"]] == [1, 2, 3]
+    assert "weight" not in documents["mixed.pdf"]["pages"][0]
+    positions = [texts["mixed.md"].index(f"<!-- PDF page {n} -->") for n in (1, 2, 3)]
+    assert positions == sorted(positions)
