@@ -16,7 +16,7 @@ export REPLICATE_API_TOKEN=...
 ./chandra_batch.py thesis.pdf --pages thesis.pdf=197-219 --out markdown/
 ```
 
-It skips PDFs that already have a `.md` (`--force` redoes them), splits big jobs into calls of up to 300 pages, shows progress and cost, and lists the pages to check. If anything failed it says what and exits 1. A PDF with a failed page still gets a `.md`, so redo it with `--force`.
+It skips PDFs that already have a `.md` (`--force` redoes them), splits big jobs into calls of up to 300 pages, runs up to 4 calls in parallel (`--parallel N`), optionally puts `manifest-*.json` in `--manifest-dir`, shows progress and cost, and lists the pages to check. If anything failed it says what and exits 1. A PDF with a failed page still gets a `.md`, so redo it with `--force`.
 
 ## Inputs
 
@@ -53,7 +53,7 @@ Measured on an L40S, the GPU this runs on:
 | 13 papers, many of them scans | 251 | 10 min 23 s | $0.61 | 0.24 cents |
 | One 910-page book, split into 4 calls by the client | 910 | 27 min 53 s | $1.63 | 0.18 cents |
 
-The calls run one after another: the book took 36 minutes, including startup. A single page that Chandra gets stuck on takes about 3 minutes per try, so it can hold up its call for many minutes. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
+Calls run up to 4 in parallel by default (`--parallel 1` forces sequential calls to avoid extra cold starts on small 2-call jobs). Inside a call, heavier pages start first so dense tables overlap with short pages, and runaway repetition loops are aborted early while streaming rather than waiting for all 12,384 tokens. Two short papers (10 pages) took about a minute, or two on a freshly started model. The first call after a quiet period also waits a few minutes for the model to start. Replicate bills private models for startup and idle time too.
 
 ## Limitations
 

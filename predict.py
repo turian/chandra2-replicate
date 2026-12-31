@@ -24,12 +24,14 @@ from pathlib import Path as FilePath
 import pypdfium2 as pdfium
 from bs4 import BeautifulSoup
 from chandra.input import load_pdf_images, parse_range_str
-from chandra.model.schema import BatchInputItem
-from chandra.model.util import detect_repeat_token
-from chandra.model.vllm import generate_vllm
+from chandra.model.schema import BatchInputItem, GenerationResult
+from chandra.model.util import detect_repeat_token, scale_to_fit
+from chandra.model.vllm import _normalize_api_base, image_to_base64
 from chandra.output import parse_html, parse_markdown
+from chandra.prompts import PROMPT_MAPPING
 from chandra.settings import settings
 from cog import BaseModel, BaseRunner, Input, Path
+from openai import OpenAI
 
 MODEL_ID = "datalab-to/chandra-ocr-2"
 MODEL_REVISION = "f656dff3516a3ead1bb03bd8abc81ee76ad3170a"
@@ -52,6 +54,14 @@ RUN_BUDGET_S = 22 * 60
 LONGEST_LOOP = 2000
 LOOP_MARK = "**[OCR repeated itself here: the rest of page {} may be missing]**"
 
+# Stop a runaway loop while streaming, instead of waiting for all 12,384 tokens (~6 minutes).
+# Much stricter than repeats(), so a legitimate table with a dozen identical rows is never cut.
+STREAM_ABORT_MIN_TOKENS = 2000
+STREAM_ABORT_CHECK_EVERY = 256
+STREAM_ABORT_CHARS = 3000
+STREAM_ABORT_MIN_REPEATS = 6
+STREAM_ABORT_SHORT_REPEATS = 16
+
 # A page can also use up its tokens without repeating itself exactly, by describing a
 # diagram at length, and then its text is lost. Each try takes about 3 minutes, so stop early.
 TOKEN_LIMIT_RETRIES = 2
@@ -69,6 +79,7 @@ OCR_WARNING = (
 
 # pdfium is not thread-safe, so every call into it holds this lock.
 PDFIUM_LOCK = threading.Lock()
+VLLM_CLIENT = threading.local()
 
 
 class Output(BaseModel):
@@ -88,6 +99,7 @@ class Page:
     markdown: str = ""
     words: int = 0
     looped: bool = False
+    weight: int = 0  # built-in text length, used only to start heavy pages first
 
 
 @dataclass
@@ -136,19 +148,25 @@ def open_document(path: str, name: str, wanted: list[int] | None) -> Document:
     try:
         with PDFIUM_LOCK:
             pdf = pdfium.PdfDocument(path)
-            count = len(pdf)
-            pdf.close()
+            try:
+                count = len(pdf)
+                if wanted and wanted[-1] >= count:
+                    document.error = (
+                        f"Page {wanted[-1] + 1} was requested, but the PDF has {count} pages"
+                    )
+                    return document
+                if not count:
+                    document.error = "The PDF has no pages"
+                    return document
+                indices = range(count) if wanted is None else wanted
+                weights = [len(pdf[i].get_textpage().get_text_bounded()) for i in indices]
+            finally:
+                pdf.close()
     except pdfium.PdfiumError as e:
         reason = "it is encrypted" if "password" in str(e).lower() else str(e)
         document.error = f"Can't open this PDF: {reason}"
         return document
-    indices = range(count) if wanted is None else wanted
-    if wanted and wanted[-1] >= count:
-        document.error = f"Page {wanted[-1] + 1} was requested, but the PDF has {count} pages"
-    elif not count:
-        document.error = "The PDF has no pages"
-    else:
-        document.pages = [Page(number=i + 1) for i in indices]
+    document.pages = [Page(number=i + 1, weight=w) for i, w in zip(indices, weights, strict=True)]
     return document
 
 
@@ -183,6 +201,100 @@ def repeats(raw: str) -> bool:
     )
 
 
+def runaway_loop(raw: str) -> bool:
+    """True when the growing end of an answer is stuck repeating a passage at length."""
+    for text in (raw, raw[:-50]):
+        length = len(text)
+        if length < STREAM_ABORT_CHARS:
+            continue
+        max_size = min(LONGEST_LOOP, length // STREAM_ABORT_MIN_REPEATS)
+        for size in range(1, max_size + 1):
+            passage = text[length - size :]
+            if text[length - 2 * size : length - size] != passage:
+                continue
+            needed = max(
+                STREAM_ABORT_SHORT_REPEATS if size < 100 else STREAM_ABORT_MIN_REPEATS,
+                (STREAM_ABORT_CHARS + size - 1) // size,
+            )
+            if length < size * needed:
+                continue
+            pos, count = length - 2 * size, 2
+            while count < needed and text[pos - size : pos] == passage:
+                pos -= size
+                count += 1
+            if count >= needed:
+                return True
+    return False
+
+
+def vllm_client() -> OpenAI:
+    client = getattr(VLLM_CLIENT, "client", None)
+    if client is None:
+        client = OpenAI(
+            api_key=settings.VLLM_API_KEY,
+            base_url=_normalize_api_base(settings.VLLM_API_BASE),
+        )
+        VLLM_CLIENT.client = client
+    return client
+
+
+def generate_vllm(
+    batch: list[BatchInputItem],
+    max_retries: int = 0,
+    temperature: float = 0.0,
+    top_p: float = 0.1,
+    may_continue=None,
+) -> list[GenerationResult]:
+    """Stream from local vLLM with Chandra's exact prompt and image, aborting loops early."""
+    del max_retries  # generate() owns the retry schedule
+    client = vllm_client()
+    results = []
+    for item in batch:
+        prompt = item.prompt or PROMPT_MAPPING[item.prompt_type or "ocr_layout"]
+        image_b64 = image_to_base64(scale_to_fit(item.image))
+        content = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+            {"type": "text", "text": prompt},
+        ]
+        try:
+            parts, streamed_tokens, usage_tokens = [], 0, None
+            with client.chat.completions.create(
+                model=settings.VLLM_MODEL_NAME,
+                messages=[{"role": "user", "content": content}],
+                max_tokens=settings.MAX_OUTPUT_TOKENS,
+                temperature=temperature,
+                top_p=top_p,
+                stream=True,
+                stream_options={"include_usage": True},
+            ) as stream:
+                for chunk in stream:
+                    if may_continue and not may_continue():
+                        raise RuntimeError("Generation stopped before completion")
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None and getattr(usage, "completion_tokens", None) is not None:
+                        usage_tokens = int(usage.completion_tokens)
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta.content if chunk.choices[0].delta else None
+                    if not delta:
+                        continue
+                    parts.append(delta)
+                    streamed_tokens += 1
+                    if (
+                        streamed_tokens >= STREAM_ABORT_MIN_TOKENS
+                        and streamed_tokens % STREAM_ABORT_CHECK_EVERY == 0
+                        and runaway_loop("".join(parts))
+                    ):
+                        break
+            raw = "".join(parts)
+            tokens = usage_tokens if usage_tokens is not None else streamed_tokens
+            results.append(GenerationResult(raw=raw, token_count=tokens, error=False))
+        except Exception as e:
+            print(f"Error during VLLM generation: {e}", flush=True)
+            results.append(GenerationResult(raw="", token_count=0, error=True))
+    return results
+
+
 def cut_loop(raw: str) -> str:
     """Keep one copy of the passage that a cut-off answer repeats at its end.
 
@@ -215,6 +327,7 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
             max_retries=0,
             temperature=temperature,
             top_p=0.95 if attempt else 0.1,
+            may_continue=may_retry,
         )[0]
         if not result.error:
             raw, page.tokens = result.raw, result.token_count
@@ -231,14 +344,14 @@ def generate(image, max_retries: int, may_retry, page: Page) -> str:
     page.retries = attempt
     if raw is None:
         raise RuntimeError("vLLM returned an error on every try")
-    if page.tokens >= settings.MAX_OUTPUT_TOKENS and cut_off:
+    if (page.tokens >= settings.MAX_OUTPUT_TOKENS or runaway_loop(raw)) and cut_off:
         raw, page.tokens = cut_off  # the first is the least random, and better than a loop
     if page.tokens >= settings.MAX_OUTPUT_TOKENS:
         page.warnings.append("hit the token limit, so the end of the page may be missing")
     if repeats(raw):
         page.warnings.append("kept repeating itself")
         # An answer that ended by itself may be a table whose rows really are the same.
-        if page.tokens >= settings.MAX_OUTPUT_TOKENS:
+        if page.tokens >= settings.MAX_OUTPUT_TOKENS or runaway_loop(raw):
             page.looped = True
             raw = cut_loop(raw)
     return raw
@@ -308,7 +421,11 @@ def build_manifest(documents: list[Document], seconds: float) -> dict:
                 "output": None if d.error else f"{FilePath(d.name).stem}.md",
                 "error": d.error,
                 "pages": [
-                    {k: v for k, v in asdict(p).items() if k not in ("markdown", "words", "looped")}
+                    {
+                        k: v
+                        for k, v in asdict(p).items()
+                        if k not in ("markdown", "words", "looped", "weight")
+                    }
                     for p in d.pages
                 ],
             }
@@ -470,12 +587,15 @@ class Runner(BaseRunner):
             self.require_server()
 
         deadline = started + RUN_BUDGET_S
+        # Start the heaviest pages first so dense tables overlap with short pages instead
+        # of straggling alone at the end of the batch. document.pages keeps original order.
+        ordered = sorted(jobs, key=lambda item: item[1].weight, reverse=True)
         pool = ThreadPoolExecutor(CONCURRENT_PAGES)
         try:
             print(f"PROGRESS 0/{len(jobs)}", flush=True)
             futures = [
                 pool.submit(self.convert_page, d, p, max_retries, include_headers_footers, deadline)
-                for d, p in jobs
+                for d, p in ordered
             ]
             for done, future in enumerate(as_completed(futures), start=1):
                 future.result()

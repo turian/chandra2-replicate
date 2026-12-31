@@ -1,5 +1,7 @@
 import io
 import json
+import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -37,9 +39,13 @@ class FakeReplicate:
 
     calls: list = []
     fail_page = None
+    delays: dict[str, float] = {}
 
     def __init__(self, token):
         self.outputs = {}
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self.stop = threading.Event()
 
     def latest_version(self):
         return "v1"
@@ -48,13 +54,24 @@ class FakeReplicate:
         return {"id": pdf.name, "urls": {"get": f"https://api.replicate.com/v1/files/{pdf.name}"}}
 
     def call(self, method, url, **kwargs):
-        FakeReplicate.calls.append((method, url))
+        with self._lock:
+            FakeReplicate.calls.append((method, url))
+
+    def cancel_all(self):
+        self.stop.set()
 
     def predict(self, version, inputs, show):
-        FakeReplicate.calls.append(inputs)
+        with self._lock:
+            FakeReplicate.calls.append(inputs)
+            self._next_id += 1
+            pred_id = f"p{self._next_id}"
+        page_ranges = json.loads(inputs["page_ranges"])
+        delay = max((self.delays.get(v, 0.0) for v in page_ranges.values()), default=0.0)
+        if delay:
+            time.sleep(delay)
         buffer, documents = io.BytesIO(), []
         with zipfile.ZipFile(buffer, "w") as archive:
-            for name, pages in json.loads(inputs["page_ranges"]).items():
+            for name, pages in page_ranges.items():
                 numbers = [int(p) for p in pages.split(",")]
                 stem = Path(name).stem
                 archive.writestr(
@@ -69,12 +86,21 @@ class FakeReplicate:
                 documents.append(
                     {"name": name, "output": f"{stem}.md", "error": None, "pages": rows}
                 )
-        self.outputs = {"m": json.dumps({"documents": documents}).encode(), "r": buffer.getvalue()}
-        output = {"manifest": "m", "results": "r"}
-        return {"id": "p1", "status": "succeeded", "output": output, "metrics": {"predict_time": 1}}
+        m_key, r_key = f"m-{pred_id}", f"r-{pred_id}"
+        with self._lock:
+            self.outputs[m_key] = json.dumps({"documents": documents}).encode()
+            self.outputs[r_key] = buffer.getvalue()
+        output = {"manifest": m_key, "results": r_key}
+        return {
+            "id": pred_id,
+            "status": "succeeded",
+            "output": output,
+            "metrics": {"predict_time": 1},
+        }
 
     def download(self, url):
-        return self.outputs[url]
+        with self._lock:
+            return self.outputs[url]
 
 
 @pytest.fixture
@@ -83,6 +109,7 @@ def replicate(monkeypatch):
     monkeypatch.setattr(client, "Replicate", FakeReplicate)
     monkeypatch.setattr(FakeReplicate, "calls", [])
     monkeypatch.setattr(FakeReplicate, "fail_page", None)
+    monkeypatch.setattr(FakeReplicate, "delays", {})
     return FakeReplicate
 
 
@@ -176,3 +203,34 @@ def test_gives_up_and_cancels_when_a_call_never_starts(monkeypatch):
 def test_downloads_read_files_sent_inside_the_reply():
     api = client.Replicate("token")
     assert api.download("data:application/zip;base64,UEsFBg==") == b"PK\x05\x06"
+
+
+def test_parallel_calls_rejoin_split_pdf_in_page_order_and_respect_manifest_dir(
+    replicate, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(client, "MAX_PAGES", 2)
+    # First part finishes last, last part finishes first — rejoined output must stay 1-2, 3-4, 5-5.
+    monkeypatch.setattr(replicate, "delays", {"1,2": 0.08, "3,4": 0.04, "5": 0.0})
+    pdf, out, manifests = make_pdf(tmp_path / "a.pdf", 5), tmp_path / "out", tmp_path / "manifests"
+    code = client.main(
+        [str(pdf), "--out", str(out), "--manifest-dir", str(manifests), "--parallel", "3"]
+    )
+    assert code == 0
+    assert (out / "a.md").read_text() == "> **Note: OCR\n\na.pdf 1-2\n\na.pdf 3-4\n\na.pdf 5-5\n"
+    assert list(out.glob("manifest-*.json")) == []
+    assert len(list(manifests.glob("manifest-*.json"))) == 3
+
+
+def test_cancel_all_cancels_every_active_prediction(monkeypatch):
+    canceled = []
+
+    def call(self, method, url, **kwargs):
+        canceled.append((method, url.rsplit("/", 2)[-2:]))
+        return None
+
+    monkeypatch.setattr(client.Replicate, "call", call)
+    api = client.Replicate("token")
+    api._active.update({"p1", "p2"})
+    api.cancel_all()
+    assert api.stop.is_set()
+    assert sorted(canceled) == [("POST", ["p1", "cancel"]), ("POST", ["p2", "cancel"])]
